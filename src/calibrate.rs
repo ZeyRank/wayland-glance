@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::{
     camera::Camera,
     gaze::{Calibration, CalibrationQuality, DistanceProfile, Observation, Output, Target},
+    language::{tr, tr_format},
 };
 
 const POINTS: [(f64, f64); 5] = [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8)];
@@ -30,7 +31,10 @@ struct Screen {
 }
 
 fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
-    let display = gdk::Display::default().context("Wayland-дисплей недоступний")?;
+    let display = gdk::Display::default().context(tr!(
+        "Wayland display unavailable",
+        "Wayland-дисплей недоступний"
+    ))?;
     let monitors: Vec<_> = display
         .monitors()
         .iter::<gdk::Monitor>()
@@ -41,10 +45,19 @@ fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
             let monitor = monitors
                 .iter()
                 .find(|monitor| monitor.connector().as_deref() == Some(&output.name))
-                .with_context(|| format!("GTK не знайшов монітор {}", output.name))?
+                .with_context(|| {
+                    tr_format!(
+                        "GTK could not find monitor {}",
+                        "GTK не знайшов монітор {}",
+                        output.name
+                    )
+                })?
                 .clone();
             let window = gtk::Window::builder()
-                .title("Калібрування Wayland Glance")
+                .title(tr!(
+                    "Wayland Glance calibration",
+                    "Калібрування Wayland Glance"
+                ))
                 .build();
             let drawing = gtk::DrawingArea::builder()
                 .hexpand(true)
@@ -77,7 +90,7 @@ fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
                 .build();
             let label = gtk::Label::builder().wrap(true).max_width_chars(72).build();
             label.add_css_class("heading");
-            let start = gtk::Button::with_label("Почати");
+            let start = gtk::Button::with_label(tr!("Start", "Почати"));
             start.set_halign(gtk::Align::Center);
             instructions.append(&label);
             instructions.append(&start);
@@ -116,14 +129,35 @@ fn present(screen: &Screen) {
     screen.window.present();
 }
 
-const DISTANCES: [(&str, &str); 3] = [
-    (
-        "Близько",
-        "Сядь ближче до камери. Обидва ока мають лишатися в кадрі.",
-    ),
-    ("Середньо", "Відсунься на звичну робочу відстань."),
-    ("Далеко", "Відсунься ще далі, як коли сидиш відкинувшись."),
-];
+// The first field preserves the distance labels used in version 1 diagnostics.
+fn distances() -> [(&'static str, &'static str, &'static str); 3] {
+    [
+        (
+            "Близько",
+            tr!("Near", "Близько"),
+            tr!(
+                "Sit closer to the camera. Keep both eyes in frame.",
+                "Сядь ближче до камери. Обидва ока мають лишатися в кадрі.",
+            ),
+        ),
+        (
+            "Середньо",
+            tr!("Medium", "Середньо"),
+            tr!(
+                "Move back to your usual working distance.",
+                "Відсунься на звичну робочу відстань."
+            ),
+        ),
+        (
+            "Далеко",
+            tr!("Far", "Далеко"),
+            tr!(
+                "Move farther back, as you would when leaning back in your chair.",
+                "Відсунься ще далі, як коли сидиш відкинувшись.",
+            ),
+        ),
+    ]
+}
 
 fn show_screen(screens: &[Screen], screen: &Screen) {
     if !screen.window.is_visible() {
@@ -138,14 +172,16 @@ fn show_screen(screens: &[Screen], screen: &Screen) {
 
 fn prompt(screens: &[Screen], distance: usize, problem: Option<&str>) {
     let first = &screens[0];
-    let (name, instruction) = DISTANCES[distance];
+    let distances = distances();
+    let (_, name, instruction) = distances[distance];
     let message = problem.unwrap_or(instruction);
     first.point.set(None);
     first.drawing.queue_draw();
-    first.label.set_text(&format!(
+    first.label.set_text(&tr_format!(
+        "{}/{} · {name}\n{message} When ready, click Start. Press Esc to cancel.",
         "{}/{} · {name}\n{message} Коли сядеш, натисни «Почати». Esc скасовує.",
         distance + 1,
-        DISTANCES.len()
+        distances.len()
     ));
     first.start.set_visible(true);
     show_screen(screens, first);
@@ -174,17 +210,26 @@ fn capture(device: String) -> Receiver<Result<Option<Observation>>> {
     rx
 }
 
-fn show_quality(screen: &Screen, qualities: &[(&str, Option<CalibrationQuality>)]) {
-    let mut lines = vec!["Калібрування збережено. Перевірка на пропущених точках".into()];
-    for (distance, quality) in qualities {
+fn show_quality(screen: &Screen, qualities: &[(&str, &str, Option<CalibrationQuality>)]) {
+    let mut lines = vec![
+        tr!(
+            "Calibration saved. Accuracy on held-out targets",
+            "Калібрування збережено. Перевірка на пропущених точках"
+        )
+        .into(),
+    ];
+    for (_, distance, quality) in qualities {
         let Some(quality) = quality else {
-            lines.push(format!("{distance} · оцінку якості не вдалося отримати"));
+            lines.push(tr_format!(
+                "{distance} · accuracy could not be measured",
+                "{distance} · оцінку якості не вдалося отримати"
+            ));
             continue;
         };
-        let error =
-            |value: Option<f64>| value.map_or_else(|| "—".into(), |px| format!("{px:.0} пкс"));
-        lines.push(format!(
-            "{distance} · X {} · Y {}\nОчі {}/{} кадрів · оцінки {}/{} · у межах екранів {}",
+        let error = |value: Option<f64>| {
+            value.map_or_else(|| "—".into(), |px| tr_format!("{px:.0} px", "{px:.0} пкс"))
+        };
+        lines.push(tr_format!("{distance} · X {} · Y {}\nEyes detected in {}/{} frames · gaze estimates {}/{} · within screen bounds {}", "{distance} · X {} · Y {}\nОчі {}/{} кадрів · оцінки {}/{} · у межах екранів {}",
             error(quality.mean_absolute_x_px),
             error(quality.mean_absolute_y_px),
             quality.eye_detections,
@@ -196,7 +241,7 @@ fn show_quality(screen: &Screen, qualities: &[(&str, Option<CalibrationQuality>)
     }
     let distances: Vec<_> = qualities
         .iter()
-        .map(|(distance, quality)| serde_json::json!({ "distance": distance, "quality": quality }))
+        .map(|(id, _, quality)| serde_json::json!({ "distance": id, "quality": quality }))
         .collect();
     let saved = crate::focus_trace::report_path("calibration-quality", "json").and_then(|path| {
         crate::save_json(
@@ -209,16 +254,25 @@ fn show_quality(screen: &Screen, qualities: &[(&str, Option<CalibrationQuality>)
     });
     if let Err(error) = saved {
         eprintln!("{error:#}");
-        lines.push("Не вдалося зберегти звіт якості у файл.".into());
+        lines.push(
+            tr!(
+                "Could not save the accuracy report.",
+                "Не вдалося зберегти звіт якості у файл."
+            )
+            .into(),
+        );
     }
     screen.label.set_text(&lines.join("\n\n"));
-    screen.start.set_label("Готово");
+    screen.start.set_label(tr!("Done", "Готово"));
     screen.start.set_visible(true);
     screen.start.grab_focus();
 }
 
 pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
-    gtk::init().context("Не вдалося відкрити вікно калібрування")?;
+    gtk::init().context(tr!(
+        "Could not open the calibration window",
+        "Не вдалося відкрити вікно калібрування"
+    ))?;
     let loop_ = glib::MainLoop::new(None, false);
     let screens = screens(&outputs, &loop_)?;
     let mut targets: Vec<_> = (0..outputs.len())
@@ -249,11 +303,15 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
 
     let rx = capture(camera.clone());
 
-    let result = Rc::new(RefCell::new(Err(anyhow!("Калібрування скасовано"))));
+    let result = Rc::new(RefCell::new(Err(anyhow!(tr!(
+        "Calibration canceled",
+        "Калібрування скасовано"
+    )))));
     let keep_result = result.clone();
     let mut index = 0;
-    let mut profiles = Vec::with_capacity(DISTANCES.len());
-    let mut qualities = Vec::with_capacity(DISTANCES.len());
+    let distances = distances();
+    let mut profiles = Vec::with_capacity(distances.len());
+    let mut qualities = Vec::with_capacity(distances.len());
     let mut camera_frames = 0;
 
     let mut sizes = Vec::with_capacity(targets.len() * FRAMES);
@@ -264,7 +322,10 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
         let frame = match rx.try_recv() {
             Ok(Ok(frame)) => Some(frame),
             Ok(Err(error)) => {
-                screen.label.set_text(&format!("{error:#}. Натисни Esc."));
+                screen.label.set_text(&tr_format!(
+                    "{error:#}. Press Esc.",
+                    "{error:#}. Натисни Esc."
+                ));
                 screen.start.set_visible(false);
                 *keep_result.borrow_mut() = Err(error);
                 return glib::ControlFlow::Break;
@@ -275,12 +336,13 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
         if !started.get() {
             return glib::ControlFlow::Continue;
         }
-        let (distance, _) = DISTANCES[profiles.len()];
+        let (distance_id, distance, _) = distances[profiles.len()];
         if announced != Some(index) {
             screen.start.set_visible(false);
             screen.point.set(Some(targets[index].position));
             screen.drawing.queue_draw();
-            screen.label.set_text(&format!(
+            screen.label.set_text(&tr_format!(
+                "{distance} · dot {}/{}\nStay at this distance and look at the dot.",
                 "{distance} · точка {}/{}\nЗалишайся на цій відстані та дивись на точку.",
                 index + 1,
                 targets.len()
@@ -295,16 +357,18 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
             if let Some(observation) = frame {
                 targets[index].frames.push(observation.feature);
                 sizes.push(observation.face_size);
-                screen.label.set_text(&format!(
+                screen.label.set_text(&tr_format!(
+                    "{distance} · dot {}/{} · {}%",
                     "{distance} · точка {}/{} · {}%",
                     index + 1,
                     targets.len(),
                     targets[index].frames.len() * 100 / FRAMES,
                 ));
             } else if point_start.elapsed() > Duration::from_secs(3) {
-                screen
-                    .label
-                    .set_text("Камері потрібен чіткий вигляд обох очей. Дивись на точку.");
+                screen.label.set_text(tr!(
+                    "The camera needs a clear view of both eyes. Look at the dot.",
+                    "Камері потрібен чіткий вигляд обох очей. Дивись на точку."
+                ));
             }
         }
         if targets[index].frames.len() == FRAMES {
@@ -325,9 +389,9 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
                                 eprintln!("{error:#}");
                             })
                             .ok();
-                        qualities.push((distance, quality));
+                        qualities.push((distance_id, distance, quality));
                         profiles.push(profile);
-                        if profiles.len() == DISTANCES.len() {
+                        if profiles.len() == distances.len() {
                             let completed = std::mem::take(&mut profiles)
                                 .try_into()
                                 .unwrap_or_else(|_| {
@@ -338,7 +402,10 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
                             if let Err(ref error) = saved {
                                 screen.point.set(None);
                                 screen.drawing.queue_draw();
-                                screen.label.set_text(&format!("{error:#}. Натисни Esc."));
+                                screen.label.set_text(&tr_format!(
+                                    "{error:#}. Press Esc.",
+                                    "{error:#}. Натисни Esc."
+                                ));
                             } else {
                                 screen.point.set(None);
                                 screen.drawing.queue_draw();
@@ -374,17 +441,32 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
     result.replace(Ok(()))
 }
 
-const POSES: [(&str, &str); 3] = [
-    ("normal", "Сядь на звичній висоті й відстані."),
-    (
-        "higher",
-        "Підніми голову трохи вище. Збережи відстань до камери.",
-    ),
-    (
-        "lower",
-        "Опусти голову трохи нижче за звичне положення. Збережи відстань.",
-    ),
-];
+fn poses() -> [(&'static str, &'static str); 3] {
+    [
+        (
+            "normal",
+            tr!(
+                "Sit at your usual height and distance.",
+                "Сядь на звичній висоті й відстані."
+            ),
+        ),
+        (
+            "higher",
+            tr!(
+                "Raise your head slightly. Keep the same distance from the camera.",
+                "Підніми голову трохи вище. Збережи відстань до камери.",
+            ),
+        ),
+        (
+            "lower",
+            tr!(
+                "Lower your head slightly. Keep the same distance from the camera.",
+                "Опусти голову трохи нижче за звичне положення. Збережи відстань.",
+            ),
+        ),
+    ]
+}
+
 const VERTICAL_SAMPLE: Duration = Duration::from_millis(2200);
 
 #[derive(Default)]
@@ -452,19 +534,29 @@ impl VerticalSamples {
 pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -> Result<()> {
     ensure!(
         model.matches(&camera, &outputs),
-        "Потрібне калібрування для цієї камери й розкладки"
+        tr!(
+            "Calibration is required for this camera and monitor layout",
+            "Потрібне калібрування для цієї камери й розкладки"
+        )
     );
-    gtk::init().context("Не вдалося відкрити тест вертикалі")?;
+    gtk::init().context(tr!(
+        "Could not open the vertical test",
+        "Не вдалося відкрити тест вертикалі"
+    ))?;
     let loop_ = glib::MainLoop::new(None, false);
     let output = outputs
         .into_iter()
         .max_by(|a, b| a.point((0.5, 0.5)).1.total_cmp(&b.point((0.5, 0.5)).1))
-        .context("Немає нижнього монітора")?;
+        .context(tr!("No lower monitor found", "Немає нижнього монітора"))?;
     let mut screens = screens(std::slice::from_ref(&output), &loop_)?;
-    let screen = screens.pop().context("Не вдалося створити вікно тесту")?;
-    screen
-        .window
-        .set_title(Some("Тест вертикалі · Wayland Glance"));
+    let screen = screens.pop().context(tr!(
+        "Could not create the test window",
+        "Не вдалося створити вікно тесту"
+    ))?;
+    screen.window.set_title(Some(tr!(
+        "Vertical test · Wayland Glance",
+        "Тест вертикалі · Wayland Glance"
+    )));
     let marker = (0.5, 0.5);
     let target = output.point(marker);
     screen.point.set(Some(marker));
@@ -483,17 +575,22 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
             }
         }
     });
-    let prompt = |screen: &Screen, phase: usize, retry: bool| {
+    let poses = poses();
+    let prompt = move |screen: &Screen, phase: usize, retry: bool| {
         let prefix = if retry {
-            "Камера дала замало вимірів. Спробуй ще раз.\n"
+            tr!(
+                "The camera collected too few samples. Try again.\n",
+                "Камера дала замало вимірів. Спробуй ще раз.\n"
+            )
         } else {
             ""
         };
-        screen.label.set_text(&format!(
+        screen.label.set_text(&tr_format!(
+            "{prefix}{}/{} · {}\nClick Start and look at the blue dot.",
             "{prefix}{}/{} · {}\nНатисни «Почати» і дивись на блакитну точку.",
             phase + 1,
-            POSES.len(),
-            POSES[phase].1,
+            poses.len(),
+            poses[phase].1,
         ));
         screen.start.set_visible(true);
         screen.start.grab_focus();
@@ -501,15 +598,21 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
     present(&screen);
     prompt(&screen, 0, false);
     let rx = capture(camera);
-    let result = Rc::new(RefCell::new(Err(anyhow!("Тест вертикалі скасовано"))));
+    let result = Rc::new(RefCell::new(Err(anyhow!(tr!(
+        "Vertical test canceled",
+        "Тест вертикалі скасовано"
+    )))));
     let keep_result = result.clone();
-    let mut summaries = Vec::with_capacity(POSES.len());
+    let mut summaries = Vec::with_capacity(poses.len());
     let mut samples = VerticalSamples::default();
     let interval = glib::timeout_add_local(Duration::from_millis(60), move || {
         let frame = match rx.try_recv() {
             Ok(Ok(frame)) => frame,
             Ok(Err(error)) => {
-                screen.label.set_text(&format!("{error:#}. Натисни Esc."));
+                screen.label.set_text(&tr_format!(
+                    "{error:#}. Press Esc.",
+                    "{error:#}. Натисни Esc."
+                ));
                 screen.start.set_visible(false);
                 *keep_result.borrow_mut() = Err(error);
                 return glib::ControlFlow::Break;
@@ -522,9 +625,10 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
         };
         let elapsed = started.elapsed();
         if elapsed < SETTLE {
-            screen
-                .label
-                .set_text("Дивись на точку й утримуй положення голови.");
+            screen.label.set_text(tr!(
+                "Look at the dot and hold your head still.",
+                "Дивись на точку й утримуй положення голови."
+            ));
             return glib::ControlFlow::Continue;
         }
         let recording = elapsed - SETTLE;
@@ -532,7 +636,8 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
             if let Some(frame) = frame {
                 samples.observe(&model, &frame, &output, target.1);
             }
-            screen.label.set_text(&format!(
+            screen.label.set_text(&tr_format!(
+                "Look at the dot · {}%",
                 "Дивись на точку · {}%",
                 recording.as_millis() * 100 / VERTICAL_SAMPLE.as_millis()
             ));
@@ -541,12 +646,12 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
 
         clicked_at.set(None);
         let phase = summaries.len();
-        let Some(summary) = std::mem::take(&mut samples).summarize(POSES[phase].0) else {
+        let Some(summary) = std::mem::take(&mut samples).summarize(poses[phase].0) else {
             prompt(&screen, phase, true);
             return glib::ControlFlow::Continue;
         };
         summaries.push(summary);
-        if summaries.len() < POSES.len() {
+        if summaries.len() < poses.len() {
             prompt(&screen, summaries.len(), false);
             return glib::ControlFlow::Continue;
         }
@@ -557,17 +662,19 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
                 "version": 1, "output": output, "target": target, "poses": summaries,
             });
             crate::save_json(&path, &report)?;
-            screen
-                .label
-                .set_text("Тест вертикалі збережено. Натисни «Готово».");
-            screen.start.set_label("Готово");
+            screen.label.set_text(tr!(
+                "Vertical test saved. Click Done.",
+                "Тест вертикалі збережено. Натисни «Готово»."
+            ));
+            screen.start.set_label(tr!("Done", "Готово"));
             screen.start.set_visible(true);
             screen.start.grab_focus();
             done.set(true);
             Ok(())
         })();
         if let Err(ref error) = saved {
-            screen.label.set_text(&format!(
+            screen.label.set_text(&tr_format!(
+                "Could not save the test. {error:#}. Press Esc.",
                 "Не вдалося зберегти тест. {error:#}. Натисни Esc."
             ));
         }

@@ -4,7 +4,10 @@ use anyhow::{Context, Result};
 use gtk4::{self as gtk, glib, prelude::*};
 use serde::{Deserialize, Serialize};
 
-use crate::gaze::{Output, Prediction};
+use crate::{
+    gaze::{Output, Prediction},
+    language::{Language, tr, tr_format},
+};
 
 const MIN_GAIN: f64 = 60.0;
 const MAX_GAIN: f64 = 160.0;
@@ -38,6 +41,8 @@ impl Axis {
 #[serde(default)]
 pub struct Sensitivity {
     pub monitors_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
     vertical: Axis,
     horizontal: BTreeMap<String, Axis>,
 }
@@ -111,7 +116,10 @@ impl Sensitivity {
 
 pub fn load(path: &std::path::Path) -> Result<Sensitivity> {
     Ok(crate::load_json(path)
-        .context("Не вдалося прочитати чутливість")?
+        .context(tr!(
+            "Could not read sensitivity settings",
+            "Не вдалося прочитати чутливість"
+        ))?
         .unwrap_or_default())
 }
 
@@ -155,23 +163,36 @@ fn add_axis(parent: &gtk::Box, name: &str, offset_caption: &str, axis: Axis) -> 
             scale
         };
     AxisControls {
-        gain: slider("Чутливість", MIN_GAIN, MAX_GAIN, axis.gain, 100.0, "%"),
+        gain: slider(
+            tr!("Sensitivity", "Чутливість"),
+            MIN_GAIN,
+            MAX_GAIN,
+            axis.gain,
+            100.0,
+            "%",
+        ),
         offset: slider(
             offset_caption,
             -MAX_OFFSET,
             MAX_OFFSET,
             axis.offset,
             0.0,
-            " пкс",
+            tr!(" px", " пкс"),
         ),
     }
 }
 
 pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
-    gtk::init().context("Не вдалося відкрити налаштування чутливості")?;
+    gtk::init().context(tr!(
+        "Could not open sensitivity settings",
+        "Не вдалося відкрити налаштування чутливості"
+    ))?;
     let settings = load(&path)?;
     let window = gtk::Window::builder()
-        .title("Налаштування · Wayland Glance")
+        .title(tr!(
+            "Settings · Wayland Glance",
+            "Налаштування · Wayland Glance"
+        ))
         .default_width(480)
         .default_height(550)
         .build();
@@ -187,21 +208,49 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
         widget.set_margin_start(16);
         widget.set_margin_end(16);
     }
-    let monitors_only = gtk::CheckButton::with_label("Тільки між моніторами");
+    let language_options = [None, Some(Language::En), Some(Language::Uk)];
+    let language = gtk::DropDown::from_strings(&[
+        tr!("System language", "Мова системи"),
+        "English",
+        "Українська",
+    ]);
+    let language_label = gtk::Label::new(Some(tr!("Language", "Мова")));
+    language_label.set_xalign(0.0);
+    language_label.set_mnemonic_widget(Some(&language));
+    let selected = match settings.language {
+        None => 0,
+        Some(Language::En) => 1,
+        Some(Language::Uk) => 2,
+    };
+    language.set_selected(selected);
+    let language_hint = gtk::Label::new(Some(tr!(
+        "Restart Wayland Glance after applying a language change.",
+        "Застосуй зміну мови й перезапусти Wayland Glance.",
+    )));
+    language_hint.set_wrap(true);
+    language_hint.set_xalign(0.0);
+    language_hint.add_css_class("dim-label");
+    form.append(&language_label);
+    form.append(&language);
+    form.append(&language_hint);
+
+    let monitors_only =
+        gtk::CheckButton::with_label(tr!("Switch between monitors only", "Тільки між моніторами"));
     monitors_only.set_active(settings.monitors_only);
     form.append(&monitors_only);
 
-    let intro = gtk::Label::new(Some(
-        "100% — як під час калібрування. Зсув допомагає, якщо погляд систематично потрапляє в сусіднє вікно або на сусідній екран.",
-    ));
+    let intro = gtk::Label::new(Some(tr!(
+        "100% uses the calibrated sensitivity. Adjust the offset if your gaze consistently lands in a neighboring window or on another screen.",
+        "100% — як під час калібрування. Зсув допомагає, якщо погляд систематично потрапляє в сусіднє вікно або на сусідній екран."
+    )));
     intro.set_wrap(true);
     intro.set_xalign(0.0);
     form.append(&intro);
 
     let vertical = add_axis(
         &form,
-        "Усі монітори · вгору / вниз",
-        "Зсув (− вгору, + вниз)",
+        tr!("All monitors · up / down", "Усі монітори · вгору / вниз"),
+        tr!("Offset (− up, + down)", "Зсув (− вгору, + вниз)"),
         settings.vertical,
     );
     let horizontal: Vec<_> = outputs
@@ -214,8 +263,8 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
                 .unwrap_or_default();
             let controls = add_axis(
                 &form,
-                &format!("{} · вліво / вправо", output.name),
-                "Зсув (− вліво, + вправо)",
+                &tr_format!("{} · left / right", "{} · вліво / вправо", output.name),
+                tr!("Offset (− left, + right)", "Зсув (− вліво, + вправо)"),
                 axis,
             );
             (output.name, controls)
@@ -230,9 +279,9 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
     root.append(&error);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
-    let reset = gtk::Button::with_label("Скинути");
-    let cancel = gtk::Button::with_label("Скасувати");
-    let save = gtk::Button::with_label("Застосувати");
+    let reset = gtk::Button::with_label(tr!("Reset", "Скинути"));
+    let cancel = gtk::Button::with_label(tr!("Cancel", "Скасувати"));
+    let save = gtk::Button::with_label(tr!("Apply", "Застосувати"));
     save.add_css_class("suggested-action");
     for button in [&reset, &cancel, &save] {
         actions.append(button);
@@ -290,6 +339,10 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
         move |_| {
             let mut settings = staged.borrow_mut();
             settings.monitors_only = monitors_only.is_active();
+            settings.language = language_options
+                .get(language.selected() as usize)
+                .copied()
+                .flatten();
             settings.vertical = controls.0.read();
             for (name, axis) in &controls.1 {
                 settings.horizontal.insert(name.clone(), axis.read());
@@ -300,9 +353,10 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
                         window.close();
                     }
                 }
-                Err(problem) => {
-                    error.set_text(&format!("Не вдалося зберегти налаштування. {problem:#}"))
-                }
+                Err(problem) => error.set_text(&tr_format!(
+                    "Could not save settings. {problem:#}",
+                    "Не вдалося зберегти налаштування. {problem:#}"
+                )),
             }
         }
     });
@@ -314,6 +368,21 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_preference_is_optional_and_round_trips() {
+        let mut legacy: Sensitivity = serde_json::from_str(r#"{"monitors_only":true}"#).unwrap();
+        assert_eq!(legacy.language, None);
+        assert!(legacy.monitors_only);
+
+        for language in [Language::En, Language::Uk] {
+            legacy.language = Some(language);
+            let json = serde_json::to_string(&legacy).unwrap();
+            let reopened: Sensitivity = serde_json::from_str(&json).unwrap();
+            assert_eq!(reopened.language, Some(language));
+            assert!(reopened.monitors_only);
+        }
+    }
 
     #[test]
     fn gain_and_offset_apply_on_the_correct_axes_and_monitors() {

@@ -10,6 +10,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::language::tr;
+
 use crate::gaze::Prediction;
 
 pub fn report_path(stem: &str, extension: &str) -> Result<PathBuf> {
@@ -17,7 +19,10 @@ pub fn report_path(stem: &str, extension: &str) -> Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".local/state")))
-        .context("Не вдалося знайти каталог для діагностики")?;
+        .context(tr!(
+            "Could not locate the diagnostics directory",
+            "Не вдалося знайти каталог для діагностики"
+        ))?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     Ok(state
         .join("wayland-glance")
@@ -33,7 +38,10 @@ pub struct FocusTrace {
 impl FocusTrace {
     pub fn start(layout: &str) -> Result<Self> {
         let path = report_path("focus", "jsonl")?;
-        fs::create_dir_all(path.parent().context("Немає каталогу діагностики")?)?;
+        fs::create_dir_all(path.parent().context(tr!(
+            "Missing diagnostics directory",
+            "Немає каталогу діагностики"
+        ))?)?;
         let file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)

@@ -3,6 +3,7 @@ mod camera;
 mod desktop;
 mod focus_trace;
 mod gaze;
+mod language;
 mod sensitivity;
 
 use std::{
@@ -23,6 +24,7 @@ use crate::{
     camera::Camera,
     desktop::Desktop,
     gaze::{Calibration, Output},
+    language::{tr, tr_format},
 };
 
 #[derive(Clone, Copy)]
@@ -94,29 +96,32 @@ impl ksni::Tray for Tray {
             .into()
         };
         let mut menu = Vec::new();
-        if !matches!(
-            self.status.as_str(),
-            "Стеження активне" | "Пауза · камеру звільнено" | "Пауза"
-        ) {
+        if ![
+            tr!("Tracking active", "Стеження активне"),
+            tr!("Paused · camera released", "Пауза · камеру звільнено"),
+            tr!("Pause", "Пауза"),
+        ]
+        .contains(&self.status.as_str())
+        {
             menu.push(status(&self.status));
         }
         menu.extend([
             item(
                 if self.tracking {
-                    "Пауза"
+                    tr!("Pause", "Пауза")
                 } else {
-                    "Увімкнути"
+                    tr!("Resume", "Увімкнути")
                 },
                 Action::Toggle,
                 !self.dialog_open,
             ),
             item(
-                "Калібрувати…",
+                tr!("Calibrate…", "Калібрувати…"),
                 Action::Calibrate,
                 !self.dialog_open && !self.trace_open,
             ),
             item(
-                "Налаштування…",
+                tr!("Settings…", "Налаштування…"),
                 Action::Sensitivity,
                 !self.dialog_open && !self.trace_open,
             ),
@@ -124,14 +129,22 @@ impl ksni::Tray for Tray {
         if self.diagnostics {
             let available = self.tracking && !self.dialog_open && !self.trace_open;
             menu.extend([
-                item("Діагностика фокуса · 15 с", Action::FocusTrace, available),
-                item("Тест вертикалі…", Action::VerticalTest, available),
+                item(
+                    tr!("Focus diagnostics · 15 s", "Діагностика фокуса · 15 с"),
+                    Action::FocusTrace,
+                    available,
+                ),
+                item(
+                    tr!("Vertical test…", "Тест вертикалі…"),
+                    Action::VerticalTest,
+                    available,
+                ),
             ]);
             if let Some(result) = &self.trace_result {
                 menu.push(status(result));
             }
         }
-        menu.push(item("Вийти", Action::Quit, true));
+        menu.push(item(tr!("Quit", "Вийти"), Action::Quit, true));
         menu
     }
 }
@@ -141,7 +154,10 @@ fn config_path() -> Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("Не вдалося знайти каталог налаштувань")?;
+        .context(tr!(
+            "Could not locate the configuration directory",
+            "Не вдалося знайти каталог налаштувань"
+        ))?;
     Ok(config.join("wayland-glance/calibration.json"))
 }
 
@@ -154,7 +170,10 @@ fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 fn load_calibration(path: &Path) -> Result<Option<Calibration>> {
-    load_json(path).context("Не вдалося прочитати калібрування")
+    load_json(path).context(tr!(
+        "Could not read calibration",
+        "Не вдалося прочитати калібрування"
+    ))
 }
 
 fn save_calibration(path: &Path, model: &Calibration) -> Result<()> {
@@ -163,11 +182,14 @@ fn save_calibration(path: &Path, model: &Calibration) -> Result<()> {
 
 fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let parent = path.parent().context("Немає каталогу налаштувань")?;
+    let parent = path.parent().context(tr!(
+        "Missing configuration directory",
+        "Немає каталогу налаштувань"
+    ))?;
     fs::create_dir_all(parent)?;
     let mut temporary_name = path
         .file_name()
-        .context("Немає назви файлу")?
+        .context(tr!("Missing file name", "Немає назви файлу"))?
         .to_os_string();
     temporary_name.push(format!(".{}.tmp", std::process::id()));
     let temporary = parent.join(temporary_name);
@@ -192,7 +214,7 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
 fn open_camera(device: &str, model: Option<&Calibration>, outputs: &[Output]) -> Result<Camera> {
     ensure!(
         model.is_some_and(|model| model.matches(device, outputs)),
-        "Потрібне калібрування"
+        tr!("Calibration required", "Потрібне калібрування")
     );
     Camera::open(device)
 }
@@ -205,6 +227,7 @@ fn start_dialog(device: &str, dialog: &Dialog) -> Result<Child> {
     };
     Ok(Command::new(env::current_exe()?)
         .args(["--camera", device, mode])
+        .env(language::OVERRIDE_ENV, language::current().code())
         .spawn()?)
 }
 
@@ -241,7 +264,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
     });
     let tray = Tray {
         actions: tx,
-        status: "Пауза".into(),
+        status: tr!("Pause", "Пауза").into(),
         tracking: false,
         dialog_open: false,
         trace_open: false,
@@ -258,7 +281,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
     let mut status = match open_camera(device, model.as_ref(), &outputs) {
         Ok(camera) => {
             active = Some(camera);
-            "Стеження активне".into()
+            tr!("Tracking active", "Стеження активне").into()
         }
         Err(error) => format!("{error:#}"),
     };
@@ -273,16 +296,22 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                         true
                     }
                     Dialog::Calibration => {
-                        status = "Калібрування не завершено · пауза".into();
+                        status = tr!(
+                            "Calibration incomplete · paused",
+                            "Калібрування не завершено · пауза"
+                        )
+                        .into();
                         false
                     }
                     Dialog::VerticalTest { resume } => {
                         if exit.success() {
                             tray.update(|tray| {
-                                tray.trace_result = Some("Тест вертикалі збережено".into())
+                                tray.trace_result = Some(
+                                    tr!("Vertical test saved", "Тест вертикалі збережено").into(),
+                                )
                             });
                         }
-                        status = "Пауза · камеру звільнено".into();
+                        status = tr!("Paused · camera released", "Пауза · камеру звільнено").into();
                         *resume
                     }
                     Dialog::Sensitivity { resume } => {
@@ -290,7 +319,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                             Ok(settings) => sensitivity = settings,
                             Err(error) => eprintln!("{error:#}"),
                         }
-                        status = "Пауза · камеру звільнено".into();
+                        status = tr!("Paused · camera released", "Пауза · камеру звільнено").into();
                         *resume
                     }
                 };
@@ -299,7 +328,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                     match open_camera(device, model.as_ref(), &outputs) {
                         Ok(camera) => {
                             active = Some(camera);
-                            status = "Стеження активне".into();
+                            status = tr!("Tracking active", "Стеження активне").into();
                         }
                         Err(error) => status = format!("{error:#}"),
                     }
@@ -317,7 +346,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
             finish_trace(&tray, &mut trace, reason);
         }
         let displayed_status = if trace.is_some() {
-            "Діагностика фокуса · запис"
+            tr!("Recording focus diagnostics", "Діагностика фокуса · запис")
         } else {
             &status
         };
@@ -340,9 +369,10 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
             Ok(Action::FocusTrace) if active.is_some() && child.is_none() && trace.is_none() => {
                 match focus_trace::FocusTrace::start(&signature) {
                     Ok(recorder) => trace = Some(recorder),
-                    Err(error) => {
-                        focus_trace::notify(&format!("Не вдалося почати діагностику. {error:#}"))
-                    }
+                    Err(error) => focus_trace::notify(&tr_format!(
+                        "Could not start diagnostics. {error:#}",
+                        "Не вдалося почати діагностику. {error:#}"
+                    )),
                 }
             }
             Ok(Action::Quit) => {
@@ -359,7 +389,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                     had_gaze = false;
                 }
                 if active.take().is_some() {
-                    status = "Пауза · камеру звільнено".into();
+                    status = tr!("Paused · camera released", "Пауза · камеру звільнено").into();
                 } else {
                     match desktop
                         .layout()
@@ -371,7 +401,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                             match open_camera(device, model.as_ref(), &outputs) {
                                 Ok(camera) => {
                                     active = Some(camera);
-                                    status = "Стеження активне".into();
+                                    status = tr!("Tracking active", "Стеження активне").into();
                                 }
                                 Err(error) => status = format!("{error:#}"),
                             }
@@ -396,9 +426,11 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                 match start_dialog(device, &dialog) {
                     Ok(process) => {
                         status = match dialog {
-                            Dialog::Calibration => "Калібрування",
-                            Dialog::Sensitivity { .. } => "Налаштування чутливості",
-                            Dialog::VerticalTest { .. } => "Тест вертикалі",
+                            Dialog::Calibration => tr!("Calibration", "Калібрування"),
+                            Dialog::Sensitivity { .. } => {
+                                tr!("Sensitivity settings", "Налаштування чутливості")
+                            }
+                            Dialog::VerticalTest { .. } => tr!("Vertical test", "Тест вертикалі"),
                         }
                         .into();
                         if had_gaze {
@@ -429,7 +461,11 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                 Ok(current) if current == signature => {}
                 Ok(_) => {
                     active = None;
-                    status = "Розкладка екранів змінилася · перевір калібрування".into();
+                    status = tr!(
+                        "Monitor layout changed · check calibration",
+                        "Розкладка екранів змінилася · перевір калібрування"
+                    )
+                    .into();
                     continue;
                 }
                 Err(error) => {
@@ -472,9 +508,15 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                     {
                         trace = None;
                         tray.update(|tray| {
-                            tray.trace_result = Some("Помилка запису діагностики".into())
+                            tray.trace_result = Some(
+                                tr!("Diagnostics recording failed", "Помилка запису діагностики")
+                                    .into(),
+                            )
                         });
-                        focus_trace::notify(&format!("Не вдалося записати діагностику. {error:#}"));
+                        focus_trace::notify(&tr_format!(
+                            "Could not record diagnostics. {error:#}",
+                            "Не вдалося записати діагностику. {error:#}"
+                        ));
                     }
                     Some(Ok(response["result"]
                         .as_str()
@@ -507,7 +549,11 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                     ) => {}
                 Ok(_) => {
                     active = None;
-                    status = "KWin відхилив перемикання · пауза".into();
+                    status = tr!(
+                        "KWin rejected the switch · paused",
+                        "KWin відхилив перемикання · пауза"
+                    )
+                    .into();
                 }
                 Err(error) => {
                     active = None;
@@ -530,15 +576,28 @@ fn finish_trace(
     let (label, notification) = match recorder.finish(reason) {
         Ok(path) => (
             if reason == "completed" {
-                "Запис діагностики збережено"
+                tr!("Diagnostics recording saved", "Запис діагностики збережено")
             } else {
-                "Частковий запис діагностики збережено"
+                tr!(
+                    "Partial diagnostics recording saved",
+                    "Частковий запис діагностики збережено"
+                )
             },
-            format!("Діагностику збережено\n{}", path.display()),
+            tr_format!(
+                "Diagnostics saved\n{}",
+                "Діагностику збережено\n{}",
+                path.display()
+            ),
         ),
         Err(error) => (
-            "Помилка збереження діагностики",
-            format!("Не вдалося зберегти діагностику. {error:#}"),
+            tr!(
+                "Could not save diagnostics",
+                "Помилка збереження діагностики"
+            ),
+            tr_format!(
+                "Could not save diagnostics. {error:#}",
+                "Не вдалося зберегти діагностику. {error:#}"
+            ),
         ),
     };
     tray.update(|tray| tray.trace_result = Some(label.into()));
@@ -546,6 +605,12 @@ fn finish_trace(
 }
 
 fn main() -> Result<()> {
+    let preference = config_path()
+        .and_then(|path| sensitivity::load(&path.with_file_name("sensitivity.json")))
+        .ok()
+        .and_then(|settings| settings.language);
+    language::initialize(preference);
+
     let mut args = env::args().skip(1);
     let mut device = "/dev/video0".to_owned();
     let mut mode = None;
@@ -553,7 +618,12 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--diagnostics" => diagnostics = true,
-            "--camera" => device = args.next().context("Вкажи шлях до камери після --camera")?,
+            "--camera" => {
+                device = args.next().context(tr!(
+                    "Specify a camera path after --camera",
+                    "Вкажи шлях до камери після --camera"
+                ))?
+            }
             "--check" | "--probe-camera" | "--calibrate" | "--sensitivity" | "--vertical-test"
             | "--check-image"
                 if mode.is_none() =>
@@ -567,15 +637,24 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            _ => bail!("Невідомий аргумент {arg}"),
+            _ => bail!(tr_format!(
+                "Unknown argument {arg}",
+                "Невідомий аргумент {arg}"
+            )),
         }
     }
     let image = if mode.as_deref() == Some("--check-image") {
-        Some(args.next().context("Вкажи файл зображення")?)
+        Some(
+            args.next()
+                .context(tr!("Specify an image file", "Вкажи файл зображення"))?,
+        )
     } else {
         None
     };
-    ensure!(args.next().is_none(), "Зайві аргументи");
+    ensure!(
+        args.next().is_none(),
+        tr!("Unexpected extra arguments", "Зайві аргументи")
+    );
     match mode.as_deref() {
         Some("--check-image") => camera::check_image(image.as_deref().unwrap()),
         Some("--probe-camera") => {
@@ -585,14 +664,16 @@ fn main() -> Result<()> {
                 face |= camera.read()?.is_some();
             }
             let (width, height) = camera.dimensions();
-            println!(
+            let detection = tr_format!(
+                "{device} · {width}×{height} · gaze features {}",
                 "{device} · {width}×{height} · ознаки погляду {}",
                 if face {
-                    "розпізнано"
+                    tr!("detected", "розпізнано")
                 } else {
-                    "відсутні"
+                    tr!("unavailable", "відсутні")
                 }
             );
+            println!("{detection}");
             Ok(())
         }
         Some("--check" | "--calibrate" | "--sensitivity" | "--vertical-test") => {
@@ -608,7 +689,8 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             } else if mode.as_deref() == Some("--vertical-test") {
-                let model = load_calibration(&config_path()?)?.context("Потрібне калібрування")?;
+                let model = load_calibration(&config_path()?)?
+                    .context(tr!("Calibration required", "Потрібне калібрування"))?;
                 calibrate::vertical_test(device, outputs, model)
             } else if mode.as_deref() == Some("--sensitivity") {
                 sensitivity::edit(config_path()?.with_file_name("sensitivity.json"), outputs)
@@ -630,18 +712,18 @@ mod tray_tests {
         let (actions, _receiver) = mpsc::channel();
         let mut tray = Tray {
             actions,
-            status: "Стеження активне".into(),
+            status: tr!("Tracking active", "Стеження активне").into(),
             tracking: true,
             dialog_open: false,
             trace_open: false,
-            trace_result: Some("Діагностику збережено".into()),
+            trace_result: Some(tr!("Diagnostics saved", "Діагностику збережено").into()),
             diagnostics: false,
         };
         assert_eq!(tray.menu().len(), 4);
         tray.diagnostics = true;
         assert_eq!(tray.menu().len(), 7);
         tray.diagnostics = false;
-        tray.status = "Потрібне калібрування".into();
+        tray.status = tr!("Calibration required", "Потрібне калібрування").into();
         assert_eq!(tray.menu().len(), 5);
     }
 }

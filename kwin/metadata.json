@@ -2,6 +2,7 @@
     "KPlugin": {
         "Name": "Wayland Glance",
         "Description": "Moves focus and cursor between outputs for the Wayland Glance app",
+        "Description[uk]": "Переміщує курсор і фокус між моніторами для Wayland Glance",
         "Version": "0.1.0",
         "EnabledByDefault": false
     }

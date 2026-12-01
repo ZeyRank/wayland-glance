@@ -7,6 +7,8 @@ use opencv::{
     videoio::{self, VideoCapture},
 };
 
+use crate::language::{tr, tr_format};
+
 use crate::gaze::Observation;
 
 pub struct Detector {
@@ -193,7 +195,13 @@ impl Camera {
     pub fn open(path: &str) -> Result<Self> {
         let detector = Detector::new()?;
         let mut capture = VideoCapture::from_file(path, videoio::CAP_V4L2)?;
-        ensure!(capture.is_opened()?, "Не вдалося відкрити камеру {path}");
+        ensure!(
+            capture.is_opened()?,
+            tr_format!(
+                "Could not open camera {path}",
+                "Не вдалося відкрити камеру {path}"
+            )
+        );
         capture.set(
             videoio::CAP_PROP_FOURCC,
             videoio::VideoWriter::fourcc('M', 'J', 'P', 'G')? as f64,
@@ -213,7 +221,10 @@ impl Camera {
     pub fn read(&mut self) -> Result<Option<Observation>> {
         ensure!(
             self.capture.read(&mut self.frame)? && !self.frame.empty(),
-            "Камера перестала надсилати кадри"
+            tr!(
+                "The camera stopped sending frames",
+                "Камера перестала надсилати кадри"
+            )
         );
         let mut detection = self.detector.measure(&self.frame)?;
         self.face_size = detection.as_mut().map(|observation| {
@@ -232,14 +243,26 @@ impl Camera {
 
 pub fn check_image(path: &str) -> Result<()> {
     let frame = imgcodecs::imread(path, imgcodecs::IMREAD_COLOR)?;
-    ensure!(!frame.empty(), "Не вдалося прочитати зображення");
+    ensure!(
+        !frame.empty(),
+        tr!(
+            "Could not read the image",
+            "Не вдалося прочитати зображення"
+        )
+    );
     let feature = Detector::new()?
         .measure(&frame)
-        .context("Помилка розпізнавання")?;
+        .context(tr!("Detection failed", "Помилка розпізнавання"))?;
     ensure!(
         feature.is_some(),
-        "Не вдалося отримати ознаки погляду від одного обличчя"
+        tr!(
+            "Could not detect gaze features from a single face",
+            "Не вдалося отримати ознаки погляду від одного обличчя"
+        )
     );
-    println!("Ознаки погляду розпізнано");
+    println!(
+        "{}",
+        tr!("Gaze features detected", "Ознаки погляду розпізнано")
+    );
     Ok(())
 }

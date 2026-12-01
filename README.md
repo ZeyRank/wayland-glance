@@ -1,40 +1,44 @@
 # Wayland Glance
 
-Wayland Glance перемикає курсор і клавіатурний фокус між моніторами, а також перемикає клавіатурний фокус між видимими вікнами в KDE Plasma Wayland. Застосунок написаний на Rust. Нативний адаптер KWin на C++ виконує переміщення курсора й активацію вікна на стороні композитора.
+Wayland Glance uses a webcam to move the pointer and keyboard focus between monitors and switch keyboard focus between visible windows in KDE Plasma on Wayland. The app is written in Rust. A native C++ KWin effect moves the pointer and activates windows inside the compositor.
 
-## Запуск
+## Getting started
 
-1. Після першого користувацького встановлення вийди із сеансу Plasma та увійди знову.
-2. Відкрий **Wayland Glance** з меню програм.
-3. У треї вибери **Калібрувати…**. Пройди три відстані: **Близько**, **Середньо**, **Далеко**. Для кожної відсунься або наблизься, натисни **Почати** й дивись на блакитні точки на обох екранах, зберігаючи відстань.
-4. Після успішного калібрування стеження вмикається. Для паузи або продовження натисни **Meta+Alt+G** або скористайся треєм. На паузі застосунок відпускає камеру.
+1. After installing for the first time, log out of Plasma and log back in.
+2. Open **Wayland Glance** from the application launcher.
+3. In the system tray, choose **Calibrate…** and complete the **Near**, **Medium**, and **Far** passes. For each pass, move to the requested distance, click **Start**, and look at the blue dots on each monitor without changing your distance.
+4. Tracking starts after a successful calibration. Press **Meta+Alt+G** or use the tray menu to pause and resume. Pausing releases the camera.
 
-Калібрування зв’язане з камерою та розкладкою моніторів. Під час стеження застосунок оцінює відстань за розміром обличчя в кадрі, враховує висоту очей і нахил голови та плавно поєднує сусідні профілі. Старе калібрування залишається доступним до успішного завершення трьох проходів. Після їх зміни пройди його знову. Вбудована камера за замовчуванням — `/dev/video0`. Іншу камеру можна вибрати через `wayland-glance --camera /dev/video2`.
+Calibration is specific to your camera and monitor layout. When tracking, the app estimates distance from your face size in the frame, accounts for eye height and head tilt, and blends the closest calibration profiles. The previous calibration stays available until all three passes succeed. Calibrate again if you change your camera or monitor layout. The default camera is `/dev/video0`. To select another camera, run `wayland-glance --camera /dev/video2`.
 
-Застосунок обробляє кадри локально і не записує їх. Файл `~/.config/wayland-glance/calibration.json` містить числові параметри калібрування. Для переходу на інший монітор потрібно близько 300 мс стабільного погляду. Курсор повертається до останньої позиції з відступом від краю. Для зміни фокуса між вікнами на одному моніторі дивись у середину потрібного вікна близько 500 мс. Курсор під час цього лишається на місці. Під час набору фокус лишається на місці. Стеження за фокусом поновлюється через 1,5 с після останньої клавіші набору або редагування. KWin також блокує перемикання під час руху миші, утримання кнопки, перетягування, обмеження курсора програмою або блокування сеансу.
+Camera frames are processed locally and never recorded. The file `~/.config/wayland-glance/calibration.json` stores numerical calibration parameters.
 
-Коли на нижньому моніторі два видимі вікна поруч, застосунок визначає ліве або праве за горизонтальною координатою. Біля їхньої межі фокус лишається на місці. Вказівка на інший монітор має пріоритет.
+- **Switch monitors.** Hold your gaze on another monitor for about 300 ms. The pointer returns to its last position on that monitor, with a margin from the edge.
+- **Switch windows on one monitor.** Look near the center of the target window for about 500 ms. The pointer stays in place. For two visible windows side by side on the lower monitor, the app uses the horizontal gaze position and holds focus near the boundary. Switching monitors takes priority.
+- **Keep focus while typing.** Gaze-based switching resumes 1.5 seconds after your last typing or editing keystroke. KWin also blocks switching during mouse movement, while a mouse button is held, during a drag, when an app confines the pointer, or while the session is locked.
 
+After calibration, the app reports accuracy for each distance. It evaluates each target using a model trained on the other targets. The report includes mean absolute error on the X and Y axes, how many frames contained both eyes, and how many gaze estimates the app produced. The full report is saved as `calibration-quality-*.json` in `~/.local/state/wayland-glance/`.
 
-Після калібрування з’являється звіт якості для кожної відстані. Кожну точку перевіряє окрема модель, навчена на решті точок. Звіт показує середню абсолютну похибку по X і Y, кількість розпізнаних пар очей та кількість отриманих оцінок. Повний звіт зберігається у файлі `calibration-quality-*.json` у `~/.local/state/wayland-glance/`.
+## Settings
 
+Open **Settings…** from the tray.
 
-## Налаштування
+- **Language.** Choose **English**, **Українська**, or **System language**. The system option uses Ukrainian for a Ukrainian locale and English for all other locales. Click **Apply**, then restart Wayland Glance.
+- **Sensitivity.** Adjust vertical sensitivity across all monitors and horizontal sensitivity for each monitor. Use 100% sensitivity and zero offset for the calibrated behavior. If your gaze consistently lands too high, low, or far to one side, adjust the offset in the opposite direction.
+- **Switch between monitors only.** Use gaze to move between monitors while the mouse and keyboard control focus within a monitor.
 
-У меню трея відкрий **Налаштування…**. Вгорі можна змінити чутливість вгору-вниз для всієї розкладки. Нижче є окремі повзунки вліво-вправо для кожного монітора. 100% і нульовий зсув відтворюють калібрування. Якщо погляд постійно потрапляє вище, нижче або збоку від потрібного місця, підправ зсув у протилежний бік. Зміни діють після натискання **Застосувати** і зберігаються в `~/.config/wayland-glance/sensitivity.json`.
+Settings are saved in `~/.config/wayland-glance/sensitivity.json`.
 
-Увімкни **Тільки між моніторами**, щоб перемикати поглядом монітори. Фокус у межах одного монітора тоді визначають миша й клавіатура.
+## Focus diagnostics
 
+Run `wayland-glance --diagnostics` to show diagnostic actions in the tray.
 
-## Діагностика фокуса
+- **Focus diagnostics · 15 s.** Start this action while tracking is active, then look between windows until recording ends. The tray confirms when the recording is saved, and the notification gives the path to a `focus-*.jsonl` file in `~/.local/state/wayland-glance/`. It records gaze estimates, window coordinates, and KWin decisions. It does not record camera frames, window titles, or typed text.
+- **Vertical test…** Look at a fixed dot on the lower monitor with your head at its usual height, then slightly higher and lower. The `vertical-*.json` report includes median vertical error in pixels, eye height in the frame, relative face size, and sample counts. Your saved calibration remains available after the test.
 
-Запусти `wayland-glance --diagnostics`, щоб показати діагностичні пункти. Коли стеження активне, у треї вибери **Діагностика фокуса · 15 с**. Переводь погляд між вікнами до завершення запису. У треї з’явиться підтвердження збереження. Сповіщення покаже шлях до файлу `focus-*.jsonl` у `~/.local/state/wayland-glance/`. Запис містить оцінену точку, координати вікна й рішення KWin. Кадри, назви вікон і введений текст не зберігаються.
+## Build and install
 
-**Тест вертикалі…** відкриває нерухому точку на нижньому моніторі. Він вимірює вертикальну похибку зі звичною, піднятою й опущеною головою. Звіт `vertical-*.json` містить медіанну похибку в пікселях, висоту очей у кадрі, відносний розмір обличчя та кількість вимірів. Калібрування лишається доступним для стеження після тесту.
-
-## Збірка
-
-Потрібні Rust, OpenCV 5, Clang, GTK 4.10+, CMake, заголовки поточної версії KWin і KDE Frameworks, Extra CMake Modules та заголовки Vulkan. Адаптер перевірено з KWin 6.8.3. Після оновлення KWin адаптер потрібно перезібрати з відповідними заголовками.
+You need Rust, OpenCV 5, Clang, GTK 4.10 or later, CMake, headers for your installed version of KWin and KDE Frameworks, Extra CMake Modules, and Vulkan headers. The effect was tested with KWin 6.8.3. Rebuild it against the matching headers after upgrading KWin.
 
 ```sh
 cargo test --locked
@@ -44,16 +48,16 @@ cmake --build build/kwin
 ./install-user.sh
 ```
 
-Встановлення додає ефект до окремого каталогу Qt-плагінів і налаштовує його шлях тільки для користувацького сервісу KWin. Поточний сеанс встановлення не перезапускає.
+The installer puts the effect in a separate Qt plugin directory and adds that directory to the KWin user service. It leaves your current Plasma session running.
 
 ```sh
 wayland-glance --check
 wayland-glance --probe-camera
 ```
 
-## Видалення
+## Uninstall
 
-Вийди з Wayland Glance через трій. Видали виконуваний файл, ярлик, плагіни й налаштування запуску KWin, які додав інсталятор.
+Quit Wayland Glance from the tray. Remove the binary, launcher, plugin, and KWin user service setting added by the installer.
 
 ```sh
 rm -f -- "$HOME/.local/bin/wayland-glance" \
@@ -63,6 +67,6 @@ rm -r -- "$HOME/.local/lib/wayland-glance"
 systemctl --user daemon-reload
 ```
 
-Вийди із сеансу Plasma та увійди знову, щоб KWin перечитав налаштування запуску. Особисті дані Wayland Glance зберігаються в каталогах `${XDG_CONFIG_HOME:-~/.config}/wayland-glance/` та `${XDG_STATE_HOME:-~/.local/state}/wayland-glance/`.
+Log out of Plasma and back in to reload KWin's startup settings. Calibration and settings are stored in `${XDG_CONFIG_HOME:-~/.config}/wayland-glance/`. Diagnostic reports are stored in `${XDG_STATE_HOME:-~/.local/state}/wayland-glance/`.
 
-Модель розпізнавання обличчя [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) постачається за [ліцензією MIT](assets/YuNet-LICENSE).
+The [YuNet face detection model](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) is distributed under the [MIT license](assets/YuNet-LICENSE).

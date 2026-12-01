@@ -1,6 +1,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::language::{tr, tr_format};
+
 pub const FEATURES: usize = 8;
 pub type Feature = [f64; FEATURES];
 const HEAD_POSITION: std::ops::Range<usize> = 4..6;
@@ -61,7 +63,10 @@ pub fn layout(json: &str) -> Result<Vec<Output>> {
                     && output.height > 0.0
             })
             && outputs.windows(2).all(|pair| pair[0].name != pair[1].name),
-        "Потрібні щонайменше два окремі монітори"
+        tr!(
+            "At least two separate monitors are required",
+            "Потрібні щонайменше два окремі монітори"
+        )
     );
     Ok(outputs)
 }
@@ -127,8 +132,11 @@ impl Profile {
                 .count();
             ensure!(
                 total > 0 && correct * 5 >= total * 4,
-                "Калібрування {} розпізнало {correct}/{total} кадрів. Повтори при кращому освітленні та дивись прямо на точки.",
-                output.name
+                tr_format!(
+                    "Calibration for {} recognized {correct}/{total} frames. Try again in better lighting and look directly at the dots.",
+                    "Калібрування {} розпізнало {correct}/{total} кадрів. Повтори при кращому освітленні та дивись прямо на точки.",
+                    output.name,
+                )
             );
         }
         Ok(model)
@@ -145,7 +153,10 @@ impl Profile {
         let count = training.clone().count() as f64;
         ensure!(
             count > COEFFICIENTS as f64,
-            "Замало кадрів для калібрування"
+            tr!(
+                "Too few frames for calibration",
+                "Замало кадрів для калібрування"
+            )
         );
         let mean =
             std::array::from_fn(|i| training.clone().map(|(_, f)| f[i]).sum::<f64>() / count);
@@ -303,11 +314,19 @@ impl DistanceProfile {
         let face_size = *sizes
             .get(sizes.len() / 2)
             .filter(|size| size.is_finite() && **size > 0.0)
-            .ok_or_else(|| anyhow::anyhow!("Не вдалося оцінити розмір обличчя"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(tr!(
+                    "Could not estimate face size",
+                    "Не вдалося оцінити розмір обличчя"
+                ))
+            })?;
         if let Some(previous) = previous {
             ensure!(
                 face_size <= previous.face_size * (1.0 - MIN_SIZE_CHANGE),
-                "Ця відстань надто схожа на попередню. Відсунься далі й повтори цей прохід."
+                tr!(
+                    "This distance is too close to the previous one. Move farther back and repeat this pass.",
+                    "Ця відстань надто схожа на попередню. Відсунься далі й повтори цей прохід."
+                )
             );
         }
         let model = Profile::fit(camera, outputs, targets)?;
@@ -450,7 +469,10 @@ fn solve(
         let divisor = matrix[column][column];
         ensure!(
             divisor.abs() > 1e-9,
-            "Недостатнє розділення напрямків погляду"
+            tr!(
+                "Gaze directions are too similar",
+                "Недостатнє розділення напрямків погляду"
+            )
         );
         for value in &mut matrix[column][column..] {
             *value /= divisor;

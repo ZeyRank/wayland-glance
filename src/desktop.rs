@@ -3,7 +3,7 @@ use std::sync::mpsc::Sender;
 use anyhow::{Context, Result};
 use zbus::blocking::{Connection, Proxy, connection::Builder};
 
-use crate::{Action, gaze::Prediction};
+use crate::{Action, gaze::Prediction, language::tr};
 
 const BRIDGE: &str = "org.zeyrank.WaylandGlance.KWin";
 const SERVICE: &str = "org.zeyrank.WaylandGlance";
@@ -24,7 +24,11 @@ impl Controls {
             .await?;
         if header.sender() != Some(&owner) {
             return Err(zbus::fdo::Error::AccessDenied(
-                "Only the KWin effect may toggle the camera".into(),
+                tr!(
+                    "Only the KWin effect may toggle the camera",
+                    "Лише ефект KWin може вмикати й вимикати камеру"
+                )
+                .into(),
             ));
         }
         let _ = self.0.send(Action::Toggle);
@@ -37,7 +41,10 @@ pub fn session(actions: Sender<Action>) -> Result<Connection> {
         .name(SERVICE)?
         .serve_at(PATH, Controls(actions))?
         .build()
-        .context("Wayland Glance вже працює або D-Bus сеанс недоступний")
+        .context(tr!(
+            "Wayland Glance is already running or the D-Bus session is unavailable",
+            "Wayland Glance вже працює або D-Bus сеанс недоступний"
+        ))
 }
 
 pub struct Desktop<'a>(Proxy<'a>);
@@ -49,8 +56,11 @@ impl<'a> Desktop<'a> {
 
     pub fn load(&self, bus: &Connection) -> Result<String> {
         const EFFECT: &str = "waylandglance-v6";
-        let effects = Proxy::new(bus, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects")
-            .context("Потрібен KWin у сеансі KDE Plasma Wayland")?;
+        let effects =
+            Proxy::new(bus, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects").context(tr!(
+                "KWin in a KDE Plasma Wayland session is required",
+                "Потрібен KWin у сеансі KDE Plasma Wayland"
+            ))?;
         if !effects.call::<_, _, bool>("isEffectLoaded", &(EFFECT,))? {
             for previous in [
                 "waylandglance-v5",
@@ -66,16 +76,20 @@ impl<'a> Desktop<'a> {
             let loaded: bool = effects.call("loadEffect", &(EFFECT,))?;
             anyhow::ensure!(
                 loaded,
-                "KWin не знайшов ефект Wayland Glance. Після встановлення увійди в Plasma повторно."
+                tr!(
+                    "KWin could not find the Wayland Glance effect. Log out of Plasma and back in after installation.",
+                    "KWin не знайшов ефект Wayland Glance. Після встановлення увійди в Plasma повторно."
+                )
             );
         }
         self.layout()
     }
 
     pub fn layout(&self) -> Result<String> {
-        self.0
-            .call("Layout", &())
-            .context("Адаптер Wayland Glance недоступний. Увімкни відповідний ефект KWin.")
+        self.0.call("Layout", &()).context(tr!(
+            "The Wayland Glance adapter is unavailable. Enable the corresponding KWin effect.",
+            "Адаптер Wayland Glance недоступний. Увімкни відповідний ефект KWin."
+        ))
     }
 
     pub fn observe(
@@ -92,7 +106,10 @@ impl<'a> Desktop<'a> {
                 "ObserveGaze",
                 &(output, x, y, side_output, side_x, monitors_only, layout),
             )
-            .context("KWin не відповів на оновлення погляду")
+            .context(tr!(
+                "KWin did not respond to a gaze update",
+                "KWin не відповів на оновлення погляду"
+            ))
     }
 
     pub fn trace_observation(
@@ -110,7 +127,10 @@ impl<'a> Desktop<'a> {
                 "TraceGaze",
                 &(output, x, y, side_output, side_x, monitors_only, layout),
             )
-            .context("KWin не відповів на діагностику погляду")?;
+            .context(tr!(
+                "KWin did not respond to a gaze diagnostics request",
+                "KWin не відповів на діагностику погляду"
+            ))?;
         Ok(serde_json::from_str(&reply)?)
     }
 }
