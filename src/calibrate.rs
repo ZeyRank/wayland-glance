@@ -1,0 +1,608 @@
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc::{Receiver, TryRecvError, sync_channel},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
+use serde::Serialize;
+
+use crate::{
+    camera::Camera,
+    gaze::{Calibration, CalibrationQuality, DistanceProfile, Observation, Output, Target},
+};
+
+const POINTS: [(f64, f64); 5] = [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8)];
+const FRAMES: usize = 14;
+const SETTLE: Duration = Duration::from_millis(700);
+
+struct Screen {
+    monitor: gdk::Monitor,
+    window: gtk::Window,
+    drawing: gtk::DrawingArea,
+    label: gtk::Label,
+    start: gtk::Button,
+    point: Rc<Cell<Option<(f64, f64)>>>,
+}
+
+fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
+    let display = gdk::Display::default().context("Wayland-дисплей недоступний")?;
+    let monitors: Vec<_> = display
+        .monitors()
+        .iter::<gdk::Monitor>()
+        .collect::<Result<_, _>>()?;
+    outputs
+        .iter()
+        .map(|output| {
+            let monitor = monitors
+                .iter()
+                .find(|monitor| monitor.connector().as_deref() == Some(&output.name))
+                .with_context(|| format!("GTK не знайшов монітор {}", output.name))?
+                .clone();
+            let window = gtk::Window::builder()
+                .title("Калібрування Wayland Glance")
+                .build();
+            let drawing = gtk::DrawingArea::builder()
+                .hexpand(true)
+                .vexpand(true)
+                .build();
+            let point = Rc::new(Cell::new(None::<(f64, f64)>));
+            let draw_point = point.clone();
+            drawing.set_draw_func(move |_, ctx, width, height| {
+                ctx.set_source_rgb(0.06, 0.08, 0.11);
+                let _ = ctx.paint();
+                if let Some((x, y)) = draw_point.get() {
+                    let x = x * f64::from(width);
+                    let y = y * f64::from(height);
+                    ctx.arc(x, y, 13.0, 0.0, std::f64::consts::TAU);
+                    ctx.set_source_rgb(0.25, 0.80, 1.0);
+                    let _ = ctx.fill();
+                    ctx.arc(x, y, 3.0, 0.0, std::f64::consts::TAU);
+                    ctx.set_source_rgb(1.0, 1.0, 1.0);
+                    let _ = ctx.fill();
+                }
+            });
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&drawing));
+            let instructions = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(12)
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Start)
+                .margin_top(30)
+                .build();
+            let label = gtk::Label::builder().wrap(true).max_width_chars(72).build();
+            label.add_css_class("heading");
+            let start = gtk::Button::with_label("Почати");
+            start.set_halign(gtk::Align::Center);
+            instructions.append(&label);
+            instructions.append(&start);
+            overlay.add_overlay(&instructions);
+            window.set_child(Some(&overlay));
+            let closing = loop_.clone();
+            window.connect_close_request(move |_| {
+                closing.quit();
+                glib::Propagation::Proceed
+            });
+            let keys = gtk::EventControllerKey::new();
+            let escaping = loop_.clone();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    escaping.quit();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            window.add_controller(keys);
+            Ok(Screen {
+                monitor,
+                window,
+                drawing,
+                label,
+                start,
+                point,
+            })
+        })
+        .collect()
+}
+
+fn present(screen: &Screen) {
+    screen.window.fullscreen_on_monitor(&screen.monitor);
+    screen.window.present();
+}
+
+const DISTANCES: [(&str, &str); 3] = [
+    (
+        "Близько",
+        "Сядь ближче до камери. Обидва ока мають лишатися в кадрі.",
+    ),
+    ("Середньо", "Відсунься на звичну робочу відстань."),
+    ("Далеко", "Відсунься ще далі, як коли сидиш відкинувшись."),
+];
+
+fn show_screen(screens: &[Screen], screen: &Screen) {
+    if !screen.window.is_visible() {
+        present(screen);
+    }
+    for other in screens {
+        if other.window != screen.window {
+            other.window.set_visible(false);
+        }
+    }
+}
+
+fn prompt(screens: &[Screen], distance: usize, problem: Option<&str>) {
+    let first = &screens[0];
+    let (name, instruction) = DISTANCES[distance];
+    let message = problem.unwrap_or(instruction);
+    first.point.set(None);
+    first.drawing.queue_draw();
+    first.label.set_text(&format!(
+        "{}/{} · {name}\n{message} Коли сядеш, натисни «Почати». Esc скасовує.",
+        distance + 1,
+        DISTANCES.len()
+    ));
+    first.start.set_visible(true);
+    show_screen(screens, first);
+    first.start.grab_focus();
+}
+
+fn capture(device: String) -> Receiver<Result<Option<Observation>>> {
+    let (tx, rx) = sync_channel::<Result<Option<Observation>>>(1);
+
+    thread::spawn(move || {
+        let capture = || -> Result<()> {
+            let mut camera = Camera::open(&device)?;
+            loop {
+                let feature = camera.read()?;
+                match tx.try_send(Ok(feature)) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Ok(()),
+                }
+                thread::sleep(Duration::from_millis(32));
+            }
+        };
+        if let Err(error) = capture() {
+            let _ = tx.send(Err(error));
+        }
+    });
+    rx
+}
+
+fn show_quality(screen: &Screen, qualities: &[(&str, Option<CalibrationQuality>)]) {
+    let mut lines = vec!["Калібрування збережено. Перевірка на пропущених точках".into()];
+    for (distance, quality) in qualities {
+        let Some(quality) = quality else {
+            lines.push(format!("{distance} · оцінку якості не вдалося отримати"));
+            continue;
+        };
+        let error =
+            |value: Option<f64>| value.map_or_else(|| "—".into(), |px| format!("{px:.0} пкс"));
+        lines.push(format!(
+            "{distance} · X {} · Y {}\nОчі {}/{} кадрів · оцінки {}/{} · у межах екранів {}",
+            error(quality.mean_absolute_x_px),
+            error(quality.mean_absolute_y_px),
+            quality.eye_detections,
+            quality.camera_frames,
+            quality.projections,
+            quality.eye_detections,
+            quality.in_layout
+        ));
+    }
+    let distances: Vec<_> = qualities
+        .iter()
+        .map(|(distance, quality)| serde_json::json!({ "distance": distance, "quality": quality }))
+        .collect();
+    let saved = crate::focus_trace::report_path("calibration-quality", "json").and_then(|path| {
+        crate::save_json(
+            &path,
+            &serde_json::json!({
+                "version": 1, "method": "leave_one_target_out", "error": "mean_absolute",
+                "distances": distances,
+            }),
+        )
+    });
+    if let Err(error) = saved {
+        eprintln!("{error:#}");
+        lines.push("Не вдалося зберегти звіт якості у файл.".into());
+    }
+    screen.label.set_text(&lines.join("\n\n"));
+    screen.start.set_label("Готово");
+    screen.start.set_visible(true);
+    screen.start.grab_focus();
+}
+
+pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
+    gtk::init().context("Не вдалося відкрити вікно калібрування")?;
+    let loop_ = glib::MainLoop::new(None, false);
+    let screens = screens(&outputs, &loop_)?;
+    let mut targets: Vec<_> = (0..outputs.len())
+        .flat_map(|output| {
+            POINTS.into_iter().map(move |position| Target {
+                output,
+                position,
+                frames: Vec::new(),
+            })
+        })
+        .collect();
+    let started = Rc::new(Cell::new(false));
+    let done = Rc::new(Cell::new(false));
+    for (index, screen) in screens.iter().enumerate() {
+        let started = started.clone();
+        let done = done.clone();
+        let loop_ = loop_.clone();
+        screen.start.connect_clicked(move |button| {
+            if done.get() {
+                loop_.quit();
+            } else if index == 0 {
+                started.set(true);
+                button.set_visible(false);
+            }
+        });
+    }
+    prompt(&screens, 0, None);
+
+    let rx = capture(camera.clone());
+
+    let result = Rc::new(RefCell::new(Err(anyhow!("Калібрування скасовано"))));
+    let keep_result = result.clone();
+    let mut index = 0;
+    let mut profiles = Vec::with_capacity(DISTANCES.len());
+    let mut qualities = Vec::with_capacity(DISTANCES.len());
+    let mut camera_frames = 0;
+
+    let mut sizes = Vec::with_capacity(targets.len() * FRAMES);
+    let mut announced = None;
+    let mut point_start = Instant::now();
+    let interval = glib::timeout_add_local(Duration::from_millis(60), move || {
+        let screen = &screens[targets[index].output];
+        let frame = match rx.try_recv() {
+            Ok(Ok(frame)) => Some(frame),
+            Ok(Err(error)) => {
+                screen.label.set_text(&format!("{error:#}. Натисни Esc."));
+                screen.start.set_visible(false);
+                *keep_result.borrow_mut() = Err(error);
+                return glib::ControlFlow::Break;
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+        };
+        if !started.get() {
+            return glib::ControlFlow::Continue;
+        }
+        let (distance, _) = DISTANCES[profiles.len()];
+        if announced != Some(index) {
+            screen.start.set_visible(false);
+            screen.point.set(Some(targets[index].position));
+            screen.drawing.queue_draw();
+            screen.label.set_text(&format!(
+                "{distance} · точка {}/{}\nЗалишайся на цій відстані та дивись на точку.",
+                index + 1,
+                targets.len()
+            ));
+            show_screen(&screens, screen);
+            point_start = Instant::now();
+            announced = Some(index);
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(frame) = frame.filter(|_| point_start.elapsed() >= SETTLE) {
+            camera_frames += 1;
+            if let Some(observation) = frame {
+                targets[index].frames.push(observation.feature);
+                sizes.push(observation.face_size);
+                screen.label.set_text(&format!(
+                    "{distance} · точка {}/{} · {}%",
+                    index + 1,
+                    targets.len(),
+                    targets[index].frames.len() * 100 / FRAMES,
+                ));
+            } else if point_start.elapsed() > Duration::from_secs(3) {
+                screen
+                    .label
+                    .set_text("Камері потрібен чіткий вигляд обох очей. Дивись на точку.");
+            }
+        }
+        if targets[index].frames.len() == FRAMES {
+            index += 1;
+            if index == targets.len() {
+                let profile = DistanceProfile::fit(
+                    &camera,
+                    outputs.clone(),
+                    &targets,
+                    std::mem::take(&mut sizes),
+                    profiles.last(),
+                );
+                let error = match profile {
+                    Ok(profile) => {
+                        let quality = profile
+                            .quality(&targets, camera_frames)
+                            .map_err(|error| {
+                                eprintln!("{error:#}");
+                            })
+                            .ok();
+                        qualities.push((distance, quality));
+                        profiles.push(profile);
+                        if profiles.len() == DISTANCES.len() {
+                            let completed = std::mem::take(&mut profiles)
+                                .try_into()
+                                .unwrap_or_else(|_| {
+                                    unreachable!("all distance profiles were collected")
+                                });
+                            let model = Calibration::with_distances(completed);
+                            let saved = crate::save_calibration(&path, &model);
+                            if let Err(ref error) = saved {
+                                screen.point.set(None);
+                                screen.drawing.queue_draw();
+                                screen.label.set_text(&format!("{error:#}. Натисни Esc."));
+                            } else {
+                                screen.point.set(None);
+                                screen.drawing.queue_draw();
+                                done.set(true);
+                                show_quality(screen, &qualities);
+                            }
+                            *keep_result.borrow_mut() = saved;
+                            return glib::ControlFlow::Break;
+                        }
+                        None
+                    }
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                for target in &mut targets {
+                    target.frames.clear();
+                }
+                index = 0;
+                camera_frames = 0;
+                announced = None;
+                started.set(false);
+                prompt(&screens, profiles.len(), error.as_deref());
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+    loop_.run();
+    if glib::MainContext::default()
+        .find_source_by_id(&interval)
+        .is_some()
+    {
+        interval.remove();
+    }
+    result.replace(Ok(()))
+}
+
+const POSES: [(&str, &str); 3] = [
+    ("normal", "Сядь на звичній висоті й відстані."),
+    (
+        "higher",
+        "Підніми голову трохи вище. Збережи відстань до камери.",
+    ),
+    (
+        "lower",
+        "Опусти голову трохи нижче за звичне положення. Збережи відстань.",
+    ),
+];
+const VERTICAL_SAMPLE: Duration = Duration::from_millis(2200);
+
+#[derive(Default)]
+struct VerticalSamples {
+    eye_height: Vec<f64>,
+    face_size: Vec<f64>,
+    errors: Vec<f64>,
+    outside: usize,
+}
+
+#[derive(Serialize)]
+struct VerticalSummary {
+    pose: &'static str,
+    detections: usize,
+    projections: usize,
+    outside_screen: usize,
+    median_eye_y_percent: f64,
+    median_face_size: f64,
+    median_error_y_px: Option<f64>,
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    values.sort_unstable_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    let upper = *values.get(middle)?;
+    if values.len().is_multiple_of(2) {
+        Some(f64::midpoint(values[middle - 1], upper))
+    } else {
+        Some(upper)
+    }
+}
+
+impl VerticalSamples {
+    fn observe(
+        &mut self,
+        model: &Calibration,
+        frame: &Observation,
+        output: &Output,
+        target_y: f64,
+    ) {
+        self.eye_height.push(frame.head_y() * 100.0);
+        self.face_size.push(frame.face_size);
+        if let Some(point) = model.estimate(frame) {
+            self.errors.push(point.1 - target_y);
+            self.outside += usize::from(output.at(point).is_none());
+        }
+    }
+
+    fn summarize(mut self, pose: &'static str) -> Option<VerticalSummary> {
+        if self.eye_height.len() < 8 {
+            return None;
+        }
+        Some(VerticalSummary {
+            pose,
+            detections: self.eye_height.len(),
+            projections: self.errors.len(),
+            outside_screen: self.outside,
+            median_eye_y_percent: median(&mut self.eye_height)?,
+            median_face_size: median(&mut self.face_size)?,
+            median_error_y_px: median(&mut self.errors),
+        })
+    }
+}
+
+pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -> Result<()> {
+    ensure!(
+        model.matches(&camera, &outputs),
+        "Потрібне калібрування для цієї камери й розкладки"
+    );
+    gtk::init().context("Не вдалося відкрити тест вертикалі")?;
+    let loop_ = glib::MainLoop::new(None, false);
+    let output = outputs
+        .into_iter()
+        .max_by(|a, b| a.point((0.5, 0.5)).1.total_cmp(&b.point((0.5, 0.5)).1))
+        .context("Немає нижнього монітора")?;
+    let mut screens = screens(std::slice::from_ref(&output), &loop_)?;
+    let screen = screens.pop().context("Не вдалося створити вікно тесту")?;
+    screen
+        .window
+        .set_title(Some("Тест вертикалі · Wayland Glance"));
+    let marker = (0.5, 0.5);
+    let target = output.point(marker);
+    screen.point.set(Some(marker));
+    let clicked_at = Rc::new(Cell::new(None));
+    let done = Rc::new(Cell::new(false));
+    screen.start.connect_clicked({
+        let clicked_at = clicked_at.clone();
+        let done = done.clone();
+        let loop_ = loop_.clone();
+        move |button| {
+            if done.get() {
+                loop_.quit();
+            } else {
+                clicked_at.set(Some(Instant::now()));
+                button.set_visible(false);
+            }
+        }
+    });
+    let prompt = |screen: &Screen, phase: usize, retry: bool| {
+        let prefix = if retry {
+            "Камера дала замало вимірів. Спробуй ще раз.\n"
+        } else {
+            ""
+        };
+        screen.label.set_text(&format!(
+            "{prefix}{}/{} · {}\nНатисни «Почати» і дивись на блакитну точку.",
+            phase + 1,
+            POSES.len(),
+            POSES[phase].1,
+        ));
+        screen.start.set_visible(true);
+        screen.start.grab_focus();
+    };
+    present(&screen);
+    prompt(&screen, 0, false);
+    let rx = capture(camera);
+    let result = Rc::new(RefCell::new(Err(anyhow!("Тест вертикалі скасовано"))));
+    let keep_result = result.clone();
+    let mut summaries = Vec::with_capacity(POSES.len());
+    let mut samples = VerticalSamples::default();
+    let interval = glib::timeout_add_local(Duration::from_millis(60), move || {
+        let frame = match rx.try_recv() {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => {
+                screen.label.set_text(&format!("{error:#}. Натисни Esc."));
+                screen.start.set_visible(false);
+                *keep_result.borrow_mut() = Err(error);
+                return glib::ControlFlow::Break;
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+        };
+        let Some(started) = clicked_at.get() else {
+            return glib::ControlFlow::Continue;
+        };
+        let elapsed = started.elapsed();
+        if elapsed < SETTLE {
+            screen
+                .label
+                .set_text("Дивись на точку й утримуй положення голови.");
+            return glib::ControlFlow::Continue;
+        }
+        let recording = elapsed - SETTLE;
+        if recording < VERTICAL_SAMPLE {
+            if let Some(frame) = frame {
+                samples.observe(&model, &frame, &output, target.1);
+            }
+            screen.label.set_text(&format!(
+                "Дивись на точку · {}%",
+                recording.as_millis() * 100 / VERTICAL_SAMPLE.as_millis()
+            ));
+            return glib::ControlFlow::Continue;
+        }
+
+        clicked_at.set(None);
+        let phase = summaries.len();
+        let Some(summary) = std::mem::take(&mut samples).summarize(POSES[phase].0) else {
+            prompt(&screen, phase, true);
+            return glib::ControlFlow::Continue;
+        };
+        summaries.push(summary);
+        if summaries.len() < POSES.len() {
+            prompt(&screen, summaries.len(), false);
+            return glib::ControlFlow::Continue;
+        }
+
+        let saved = (|| -> Result<()> {
+            let path = crate::focus_trace::report_path("vertical", "json")?;
+            let report = serde_json::json!({
+                "version": 1, "output": output, "target": target, "poses": summaries,
+            });
+            crate::save_json(&path, &report)?;
+            screen
+                .label
+                .set_text("Тест вертикалі збережено. Натисни «Готово».");
+            screen.start.set_label("Готово");
+            screen.start.set_visible(true);
+            screen.start.grab_focus();
+            done.set(true);
+            Ok(())
+        })();
+        if let Err(ref error) = saved {
+            screen.label.set_text(&format!(
+                "Не вдалося зберегти тест. {error:#}. Натисни Esc."
+            ));
+        }
+        screen.point.set(None);
+        screen.drawing.queue_draw();
+        *keep_result.borrow_mut() = saved;
+        glib::ControlFlow::Break
+    });
+    loop_.run();
+    if glib::MainContext::default()
+        .find_source_by_id(&interval)
+        .is_some()
+    {
+        interval.remove();
+    }
+    result.replace(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_report_keeps_rejected_counts_and_signed_error() {
+        let samples = VerticalSamples {
+            eye_height: vec![40.0; 8],
+            face_size: vec![0.3; 8],
+            errors: vec![300.0, -20.0, 100.0, 200.0],
+            outside: 2,
+        };
+        let summary = samples.summarize("higher").unwrap();
+        assert_eq!(summary.detections, 8);
+        assert_eq!(summary.projections, 4);
+        assert_eq!(summary.outside_screen, 2);
+        assert_eq!(summary.median_error_y_px, Some(150.0));
+        assert!(VerticalSamples::default().summarize("normal").is_none());
+    }
+}

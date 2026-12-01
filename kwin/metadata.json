@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Name": "Wayland Glance",
+        "Description": "Moves focus and cursor between outputs for the Wayland Glance app",
+        "Version": "0.1.0",
+        "EnabledByDefault": false
+    }
+}

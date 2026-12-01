@@ -1,0 +1,372 @@
+use std::{collections::BTreeMap, path::PathBuf};
+
+use anyhow::{Context, Result};
+use gtk4::{self as gtk, glib, prelude::*};
+use serde::{Deserialize, Serialize};
+
+use crate::gaze::{Output, Prediction};
+
+const MIN_GAIN: f64 = 60.0;
+const MAX_GAIN: f64 = 160.0;
+const MAX_OFFSET: f64 = 160.0;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(default)]
+struct Axis {
+    gain: f64,
+    offset: f64,
+}
+
+impl Default for Axis {
+    fn default() -> Self {
+        Self {
+            gain: 100.0,
+            offset: 0.0,
+        }
+    }
+}
+
+impl Axis {
+    fn apply(self, value: f64, center: f64) -> f64 {
+        let gain = self.gain.clamp(MIN_GAIN, MAX_GAIN) / 100.0;
+        let offset = self.offset.clamp(-MAX_OFFSET, MAX_OFFSET);
+        center + (value - center) * gain + offset
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Sensitivity {
+    pub monitors_only: bool,
+    vertical: Axis,
+    horizontal: BTreeMap<String, Axis>,
+}
+
+impl Sensitivity {
+    pub fn apply<'a>(&self, raw: Prediction<'a>, outputs: &'a [Output]) -> Option<Prediction<'a>> {
+        let reference = outputs
+            .iter()
+            .find(|out| {
+                out.name.starts_with("eDP")
+                    || out.name.starts_with("LVDS")
+                    || out.name.starts_with("DSI")
+            })
+            .or_else(|| {
+                outputs.iter().min_by(|left, right| {
+                    left.y
+                        .total_cmp(&right.y)
+                        .then_with(|| left.x.total_cmp(&right.x))
+                })
+            })?;
+        let top = outputs.iter().map(|out| out.y).reduce(f64::min)?;
+        let bottom = outputs
+            .iter()
+            .map(|out| out.y + out.height)
+            .reduce(f64::max)?;
+        let (x, raw_y) = raw.point;
+        let neutral = reference.point((0.5, 0.5)).1;
+        let y = self
+            .vertical
+            .apply(raw_y, neutral)
+            .clamp(top, bottom - 0.001);
+        let mut matches = outputs.iter().filter(|output| output.at((x, y)).is_some());
+        let output = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(Prediction {
+            output: &output.name,
+            point: (self.adjust_x(output, x), y),
+        })
+    }
+
+    fn adjust_x(&self, output: &Output, x: f64) -> f64 {
+        self.horizontal
+            .get(&output.name)
+            .copied()
+            .unwrap_or_default()
+            .apply(x, output.point((0.5, 0.5)).0)
+            .clamp(output.x, output.x + output.width - 0.001)
+    }
+
+    pub fn side_gaze<'a>(
+        &self,
+        (x, y): (f64, f64),
+        outputs: &'a [Output],
+    ) -> Option<(&'a str, f64)> {
+        let lower = outputs.iter().max_by(|a, b| a.y.total_cmp(&b.y))?;
+        let stacked = outputs.iter().any(|upper| {
+            upper.y + upper.height <= lower.y
+                && upper.x < lower.x + lower.width
+                && lower.x < upper.x + upper.width
+        });
+        // Forgive modest downward projection error, while rejecting points far below the screen.
+        let y_limit = lower.y + lower.height * 1.30;
+        (stacked
+            && (lower.x..lower.x + lower.width).contains(&x)
+            && (lower.y..y_limit).contains(&y))
+        .then(|| (lower.name.as_str(), self.adjust_x(lower, x)))
+    }
+}
+
+pub fn load(path: &std::path::Path) -> Result<Sensitivity> {
+    Ok(crate::load_json(path)
+        .context("Не вдалося прочитати чутливість")?
+        .unwrap_or_default())
+}
+
+struct AxisControls {
+    gain: gtk::Scale,
+    offset: gtk::Scale,
+}
+
+impl AxisControls {
+    fn read(&self) -> Axis {
+        Axis {
+            gain: self.gain.value(),
+            offset: self.offset.value(),
+        }
+    }
+
+    fn reset(&self) {
+        self.gain.set_value(100.0);
+        self.offset.set_value(0.0);
+    }
+}
+
+fn add_axis(parent: &gtk::Box, name: &str, offset_caption: &str, axis: Axis) -> AxisControls {
+    let title = gtk::Label::new(Some(name));
+    title.set_xalign(0.0);
+    title.add_css_class("heading");
+    parent.append(&title);
+    let slider =
+        |caption: &str, min: f64, max: f64, value: f64, neutral: f64, unit: &'static str| {
+            let label = gtk::Label::new(Some(caption));
+            label.set_xalign(0.0);
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, 1.0);
+            scale.set_draw_value(true);
+            scale.set_digits(0);
+            scale.set_value(value.clamp(min, max));
+            scale.add_mark(neutral, gtk::PositionType::Bottom, None);
+            scale.set_format_value_func(move |_, value| format!("{value:.0}{unit}"));
+            label.set_mnemonic_widget(Some(&scale));
+            parent.append(&label);
+            parent.append(&scale);
+            scale
+        };
+    AxisControls {
+        gain: slider("Чутливість", MIN_GAIN, MAX_GAIN, axis.gain, 100.0, "%"),
+        offset: slider(
+            offset_caption,
+            -MAX_OFFSET,
+            MAX_OFFSET,
+            axis.offset,
+            0.0,
+            " пкс",
+        ),
+    }
+}
+
+pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
+    gtk::init().context("Не вдалося відкрити налаштування чутливості")?;
+    let settings = load(&path)?;
+    let window = gtk::Window::builder()
+        .title("Налаштування · Wayland Glance")
+        .default_width(480)
+        .default_height(550)
+        .build();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    for widget in [&root, &form] {
+        widget.set_margin_top(12);
+        widget.set_margin_bottom(12);
+        widget.set_margin_start(16);
+        widget.set_margin_end(16);
+    }
+    let monitors_only = gtk::CheckButton::with_label("Тільки між моніторами");
+    monitors_only.set_active(settings.monitors_only);
+    form.append(&monitors_only);
+
+    let intro = gtk::Label::new(Some(
+        "100% — як під час калібрування. Зсув допомагає, якщо погляд систематично потрапляє в сусіднє вікно або на сусідній екран.",
+    ));
+    intro.set_wrap(true);
+    intro.set_xalign(0.0);
+    form.append(&intro);
+
+    let vertical = add_axis(
+        &form,
+        "Усі монітори · вгору / вниз",
+        "Зсув (− вгору, + вниз)",
+        settings.vertical,
+    );
+    let horizontal: Vec<_> = outputs
+        .into_iter()
+        .map(|output| {
+            let axis = settings
+                .horizontal
+                .get(&output.name)
+                .copied()
+                .unwrap_or_default();
+            let controls = add_axis(
+                &form,
+                &format!("{} · вліво / вправо", output.name),
+                "Зсув (− вліво, + вправо)",
+                axis,
+            );
+            (output.name, controls)
+        })
+        .collect();
+    scroll.set_child(Some(&form));
+    root.append(&scroll);
+
+    let error = gtk::Label::new(None);
+    error.set_wrap(true);
+    error.add_css_class("error");
+    root.append(&error);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let reset = gtk::Button::with_label("Скинути");
+    let cancel = gtk::Button::with_label("Скасувати");
+    let save = gtk::Button::with_label("Застосувати");
+    save.add_css_class("suggested-action");
+    for button in [&reset, &cancel, &save] {
+        actions.append(button);
+    }
+    root.append(&actions);
+    window.set_child(Some(&root));
+    window.set_default_widget(Some(&save));
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed({
+        let window = window.downgrade();
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    });
+    window.add_controller(keys);
+
+    let loop_ = glib::MainLoop::new(None, false);
+    window.connect_close_request({
+        let loop_ = loop_.clone();
+        move |_| {
+            loop_.quit();
+            glib::Propagation::Proceed
+        }
+    });
+    cancel.connect_clicked({
+        let window = window.downgrade();
+        move |_| {
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+        }
+    });
+    let controls = std::rc::Rc::new((vertical, horizontal));
+    reset.connect_clicked({
+        let controls = controls.clone();
+        let monitors_only = monitors_only.clone();
+        move |_| {
+            monitors_only.set_active(false);
+            controls.0.reset();
+            for (_, axis) in &controls.1 {
+                axis.reset();
+            }
+        }
+    });
+    let staged = std::cell::RefCell::new(settings);
+    save.connect_clicked({
+        let window = window.downgrade();
+        move |_| {
+            let mut settings = staged.borrow_mut();
+            settings.monitors_only = monitors_only.is_active();
+            settings.vertical = controls.0.read();
+            for (name, axis) in &controls.1 {
+                settings.horizontal.insert(name.clone(), axis.read());
+            }
+            match crate::save_json(&path, &*settings) {
+                Ok(()) => {
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                }
+                Err(problem) => {
+                    error.set_text(&format!("Не вдалося зберегти налаштування. {problem:#}"))
+                }
+            }
+        }
+    });
+    window.present();
+    loop_.run();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gain_and_offset_apply_on_the_correct_axes_and_monitors() {
+        let outputs = vec![
+            Output {
+                name: "HDMI".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+            Output {
+                name: "eDP-1".into(),
+                x: 0.0,
+                y: 1000.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+        ];
+        let raw = || Prediction {
+            output: "eDP-1",
+            point: (650.0, 1100.0),
+        };
+        let mut settings: Sensitivity = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            settings.side_gaze((650.0, 2240.0), &outputs),
+            Some(("eDP-1", 650.0))
+        );
+        assert!(settings.side_gaze((650.0, 2310.0), &outputs).is_none());
+        assert!(settings.side_gaze((650.0, 900.0), &outputs).is_none());
+        let neutral = settings.apply(raw(), &outputs).unwrap();
+        assert_eq!((neutral.output, neutral.point), ("eDP-1", (650.0, 1100.0)));
+        settings.vertical.gain = 150.0;
+        settings.horizontal.insert(
+            "HDMI".into(),
+            Axis {
+                gain: 140.0,
+                offset: -20.0,
+            },
+        );
+        let tuned = settings.apply(raw(), &outputs).unwrap();
+        assert_eq!((tuned.output, tuned.point), ("HDMI", (690.0, 900.0)));
+        let restored: Sensitivity =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let lower = restored
+            .apply(
+                Prediction {
+                    output: "eDP-1",
+                    point: (650.0, 1600.0),
+                },
+                &outputs,
+            )
+            .unwrap();
+        assert_eq!((lower.output, lower.point), ("eDP-1", (650.0, 1650.0)));
+    }
+}

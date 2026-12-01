@@ -1,0 +1,17 @@
+[package]
+name = "wayland-glance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+anyhow = "1"
+gtk4 = { version = "0.10", features = ["v4_10"] }
+ksni = { version = "0.3", features = ["blocking"] }
+opencv = { version = "0.102", default-features = false, features = ["clang-runtime", "imgcodecs", "imgproc", "objdetect", "videoio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = { version = "5", features = ["blocking-api"] }
+
+[profile.dev]
+debug = 0
