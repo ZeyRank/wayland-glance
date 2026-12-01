@@ -12,7 +12,7 @@ use gtk4::{self as gtk, gdk, glib, prelude::*};
 use serde::Serialize;
 
 use crate::{
-    camera::Camera,
+    camera::{Camera, PreviewFrame},
     gaze::{Calibration, CalibrationQuality, DistanceProfile, Observation, Output, Target},
     language::{tr, tr_format},
 };
@@ -20,6 +20,12 @@ use crate::{
 const POINTS: [(f64, f64); 5] = [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8)];
 const FRAMES: usize = 14;
 const SETTLE: Duration = Duration::from_millis(700);
+const PREVIEW_DELAY: Duration = Duration::from_millis(550);
+
+struct CaptureFrame {
+    observation: Option<Observation>,
+    preview: PreviewFrame,
+}
 
 struct Screen {
     monitor: gdk::Monitor,
@@ -27,7 +33,45 @@ struct Screen {
     drawing: gtk::DrawingArea,
     label: gtk::Label,
     start: gtk::Button,
+    preview: gtk::Box,
+    picture: gtk::Picture,
+    framing_status: gtk::Label,
     point: Rc<Cell<Option<(f64, f64)>>>,
+}
+
+impl Screen {
+    fn show_preview(&self, frame: CaptureFrame) {
+        let detected = frame.observation.is_some();
+        let PreviewFrame { width, height, bgr } = frame.preview;
+        let bytes = glib::Bytes::from_owned(bgr);
+        let texture = gdk::MemoryTexture::new(
+            width,
+            height,
+            gdk::MemoryFormat::B8g8r8,
+            &bytes,
+            width as usize * 3,
+        );
+        self.picture.set_paintable(Some(&texture));
+        self.framing_status.set_text(if detected {
+            tr!("Both eyes detected", "Обидва ока розпізнано")
+        } else {
+            tr!(
+                "Both eyes must be visible. Move back into the frame.",
+                "Потрібно бачити обидва ока. Повернись у кадр.",
+            )
+        });
+        self.preview.set_visible(true);
+        let ready_to_start = detected && self.start.is_visible() && !self.start.is_sensitive();
+        self.start.set_sensitive(detected);
+        if ready_to_start {
+            self.start.grab_focus();
+        }
+    }
+
+    fn hide_preview(&self) {
+        self.preview.set_visible(false);
+        self.picture.set_paintable(None::<&gdk::Texture>);
+    }
 }
 
 fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
@@ -92,7 +136,19 @@ fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
             label.add_css_class("heading");
             let start = gtk::Button::with_label(tr!("Start", "Почати"));
             start.set_halign(gtk::Align::Center);
+            let picture = gtk::Picture::builder()
+                .width_request(200)
+                .height_request(112)
+                .halign(gtk::Align::Center)
+                .content_fit(gtk::ContentFit::Contain)
+                .build();
+            let framing_status = gtk::Label::builder().wrap(true).max_width_chars(42).build();
+            let preview = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            preview.append(&picture);
+            preview.append(&framing_status);
+            preview.set_visible(false);
             instructions.append(&label);
+            instructions.append(&preview);
             instructions.append(&start);
             overlay.add_overlay(&instructions);
             window.set_child(Some(&overlay));
@@ -118,6 +174,9 @@ fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
                 drawing,
                 label,
                 start,
+                preview,
+                picture,
+                framing_status,
                 point,
             })
         })
@@ -183,20 +242,26 @@ fn prompt(screens: &[Screen], distance: usize, problem: Option<&str>) {
         distance + 1,
         distances.len()
     ));
+    first.hide_preview();
+    first.start.set_sensitive(false);
     first.start.set_visible(true);
     show_screen(screens, first);
     first.start.grab_focus();
 }
 
-fn capture(device: String) -> Receiver<Result<Option<Observation>>> {
-    let (tx, rx) = sync_channel::<Result<Option<Observation>>>(1);
+fn capture(device: String) -> Receiver<Result<CaptureFrame>> {
+    let (tx, rx) = sync_channel::<Result<CaptureFrame>>(1);
 
     thread::spawn(move || {
         let capture = || -> Result<()> {
             let mut camera = Camera::open(&device)?;
             loop {
-                let feature = camera.read()?;
-                match tx.try_send(Ok(feature)) {
+                let observation = camera.read()?;
+                let preview = camera.preview()?;
+                match tx.try_send(Ok(CaptureFrame {
+                    observation,
+                    preview,
+                })) {
                     Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Ok(()),
                 }
@@ -264,6 +329,7 @@ fn show_quality(screen: &Screen, qualities: &[(&str, &str, Option<CalibrationQua
     }
     screen.label.set_text(&lines.join("\n\n"));
     screen.start.set_label(tr!("Done", "Готово"));
+    screen.start.set_sensitive(true);
     screen.start.set_visible(true);
     screen.start.grab_focus();
 }
@@ -317,6 +383,7 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
     let mut sizes = Vec::with_capacity(targets.len() * FRAMES);
     let mut announced = None;
     let mut point_start = Instant::now();
+    let mut last_detection = point_start;
     let interval = glib::timeout_add_local(Duration::from_millis(60), move || {
         let screen = &screens[targets[index].output];
         let frame = match rx.try_recv() {
@@ -326,6 +393,7 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
                     "{error:#}. Press Esc.",
                     "{error:#}. Натисни Esc."
                 ));
+                screen.hide_preview();
                 screen.start.set_visible(false);
                 *keep_result.borrow_mut() = Err(error);
                 return glib::ControlFlow::Break;
@@ -334,10 +402,16 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
             Err(TryRecvError::Disconnected) => return glib::ControlFlow::Break,
         };
         if !started.get() {
+            if let Some(frame) = frame {
+                screen.show_preview(frame);
+            }
             return glib::ControlFlow::Continue;
         }
         let (distance_id, distance, _) = distances[profiles.len()];
         if announced != Some(index) {
+            for screen in &screens {
+                screen.hide_preview();
+            }
             screen.start.set_visible(false);
             screen.point.set(Some(targets[index].position));
             screen.drawing.queue_draw();
@@ -349,26 +423,36 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
             ));
             show_screen(&screens, screen);
             point_start = Instant::now();
+            last_detection = point_start;
             announced = Some(index);
             return glib::ControlFlow::Continue;
         }
-        if let Some(frame) = frame.filter(|_| point_start.elapsed() >= SETTLE) {
-            camera_frames += 1;
-            if let Some(observation) = frame {
-                targets[index].frames.push(observation.feature);
-                sizes.push(observation.face_size);
-                screen.label.set_text(&tr_format!(
-                    "{distance} · dot {}/{} · {}%",
-                    "{distance} · точка {}/{} · {}%",
-                    index + 1,
-                    targets.len(),
-                    targets[index].frames.len() * 100 / FRAMES,
-                ));
-            } else if point_start.elapsed() > Duration::from_secs(3) {
-                screen.label.set_text(tr!(
-                    "The camera needs a clear view of both eyes. Look at the dot.",
-                    "Камері потрібен чіткий вигляд обох очей. Дивись на точку."
-                ));
+        if let Some(frame) = frame {
+            if let Some(observation) = frame.observation {
+                last_detection = Instant::now();
+                if screen.preview.is_visible() {
+                    screen.hide_preview();
+                    point_start = last_detection;
+                }
+                if point_start.elapsed() >= SETTLE {
+                    camera_frames += 1;
+                    targets[index].frames.push(observation.feature);
+                    sizes.push(observation.face_size);
+                    screen.label.set_text(&tr_format!(
+                        "{distance} · dot {}/{} · {}%",
+                        "{distance} · точка {}/{} · {}%",
+                        index + 1,
+                        targets.len(),
+                        targets[index].frames.len() * 100 / FRAMES,
+                    ));
+                }
+            } else {
+                if point_start.elapsed() >= SETTLE {
+                    camera_frames += 1;
+                }
+                if last_detection.elapsed() >= PREVIEW_DELAY {
+                    screen.show_preview(frame);
+                }
             }
         }
         if targets[index].frames.len() == FRAMES {
@@ -566,11 +650,15 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
         let clicked_at = clicked_at.clone();
         let done = done.clone();
         let loop_ = loop_.clone();
+        let preview = screen.preview.clone();
+        let picture = screen.picture.clone();
         move |button| {
             if done.get() {
                 loop_.quit();
             } else {
                 clicked_at.set(Some(Instant::now()));
+                preview.set_visible(false);
+                picture.set_paintable(None::<&gdk::Texture>);
                 button.set_visible(false);
             }
         }
@@ -592,6 +680,8 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
             poses.len(),
             poses[phase].1,
         ));
+        screen.hide_preview();
+        screen.start.set_sensitive(false);
         screen.start.set_visible(true);
         screen.start.grab_focus();
     };
@@ -605,6 +695,7 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
     let keep_result = result.clone();
     let mut summaries = Vec::with_capacity(poses.len());
     let mut samples = VerticalSamples::default();
+    let mut last_detection = Instant::now();
     let interval = glib::timeout_add_local(Duration::from_millis(60), move || {
         let frame = match rx.try_recv() {
             Ok(Ok(frame)) => frame,
@@ -613,16 +704,31 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
                     "{error:#}. Press Esc.",
                     "{error:#}. Натисни Esc."
                 ));
+                screen.hide_preview();
                 screen.start.set_visible(false);
                 *keep_result.borrow_mut() = Err(error);
                 return glib::ControlFlow::Break;
             }
-            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
             Err(TryRecvError::Disconnected) => return glib::ControlFlow::Break,
         };
         let Some(started) = clicked_at.get() else {
+            screen.show_preview(frame);
             return glib::ControlFlow::Continue;
         };
+        let Some(observation) = frame.observation else {
+            if last_detection.max(started).elapsed() >= PREVIEW_DELAY {
+                screen.show_preview(frame);
+            }
+            return glib::ControlFlow::Continue;
+        };
+        last_detection = Instant::now();
+        if screen.preview.is_visible() {
+            screen.hide_preview();
+            samples = VerticalSamples::default();
+            clicked_at.set(Some(last_detection));
+            return glib::ControlFlow::Continue;
+        }
         let elapsed = started.elapsed();
         if elapsed < SETTLE {
             screen.label.set_text(tr!(
@@ -633,9 +739,7 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
         }
         let recording = elapsed - SETTLE;
         if recording < VERTICAL_SAMPLE {
-            if let Some(frame) = frame {
-                samples.observe(&model, &frame, &output, target.1);
-            }
+            samples.observe(&model, &observation, &output, target.1);
             screen.label.set_text(&tr_format!(
                 "Look at the dot · {}%",
                 "Дивись на точку · {}%",
@@ -667,6 +771,7 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
                 "Тест вертикалі збережено. Натисни «Готово»."
             ));
             screen.start.set_label(tr!("Done", "Готово"));
+            screen.start.set_sensitive(true);
             screen.start.set_visible(true);
             screen.start.grab_focus();
             done.set(true);

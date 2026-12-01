@@ -184,6 +184,33 @@ fn pupil(gray: &Mat, eye: [f64; 2], distance: f64) -> Result<Option<[f64; 2]>> {
     Ok((weight_sum > 0.0).then(|| [center[0] / weight_sum, center[1] / weight_sum]))
 }
 
+pub struct PreviewFrame {
+    pub width: i32,
+    pub height: i32,
+    pub bgr: Vec<u8>,
+}
+
+impl PreviewFrame {
+    fn from_bgr(frame: &Mat) -> Result<Self> {
+        let width = frame.cols().min(240);
+        let height = (frame.rows() * width / frame.cols()).max(1);
+        let mut preview = Mat::default();
+        imgproc::resize(
+            frame,
+            &mut preview,
+            Size::new(width, height),
+            0.0,
+            0.0,
+            imgproc::INTER_AREA,
+        )?;
+        Ok(Self {
+            width,
+            height,
+            bgr: preview.data_bytes()?.to_vec(),
+        })
+    }
+}
+
 pub struct Camera {
     capture: VideoCapture,
     frame: Mat,
@@ -236,6 +263,10 @@ impl Camera {
         Ok(detection)
     }
 
+    pub fn preview(&self) -> Result<PreviewFrame> {
+        PreviewFrame::from_bgr(&self.frame)
+    }
+
     pub fn dimensions(&self) -> (i32, i32) {
         (self.frame.cols(), self.frame.rows())
     }
@@ -265,4 +296,30 @@ pub fn check_image(path: &str) -> Result<()> {
         tr!("Gaze features detected", "Ознаки погляду розпізнано")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_the_camera_aspect_ratio_and_bgr_pixels() {
+        let frame = Mat::new_rows_cols_with_default(
+            720,
+            1280,
+            core::CV_8UC3,
+            core::Scalar::new(20.0, 80.0, 180.0, 0.0),
+        )
+        .unwrap();
+        let preview = PreviewFrame::from_bgr(&frame).unwrap();
+
+        assert_eq!((preview.width, preview.height), (240, 135));
+        assert_eq!(preview.bgr.len(), 240 * 135 * 3);
+        assert!(
+            preview
+                .bgr
+                .chunks_exact(3)
+                .all(|pixel| pixel == [20, 80, 180])
+        );
+    }
 }

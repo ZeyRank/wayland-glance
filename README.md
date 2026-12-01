@@ -6,7 +6,7 @@ Wayland Glance uses a webcam to move the pointer and keyboard focus between moni
 
 1. After installing for the first time, log out of Plasma and log back in.
 2. Open **Wayland Glance** from the application launcher.
-3. In the system tray, choose **Calibrate…** and complete the **Near**, **Medium**, and **Far** passes. For each pass, move to the requested distance, click **Start**, and look at the blue dots on each monitor without changing your distance.
+3. In the system tray, choose **Calibrate…** and complete the **Near**, **Medium**, and **Far** passes. For each pass, move to the requested distance and use the live preview to check that both eyes are visible. Click **Start** and look at the blue dots on each monitor without changing your distance. If the camera loses sight of your eyes, the preview reappears and sampling waits for you to return to the frame.
 4. Tracking starts after a successful calibration. Press **Meta+Alt+G** or use the tray menu to pause and resume. Pausing releases the camera.
 
 Calibration is specific to your camera and monitor layout. When tracking, the app estimates distance from your face size in the frame, accounts for eye height and head tilt, and blends the closest calibration profiles. The previous calibration stays available until all three passes succeed. Calibrate again if you change your camera or monitor layout. The default camera is `/dev/video0`. To select another camera, run `wayland-glance --camera /dev/video2`.
@@ -34,7 +34,7 @@ Settings are saved in `~/.config/wayland-glance/sensitivity.json`.
 Run `wayland-glance --diagnostics` to show diagnostic actions in the tray.
 
 - **Focus diagnostics · 15 s.** Start this action while tracking is active, then look between windows until recording ends. The tray confirms when the recording is saved, and the notification gives the path to a `focus-*.jsonl` file in `~/.local/state/wayland-glance/`. It records gaze estimates, window coordinates, and KWin decisions. It does not record camera frames, window titles, or typed text.
-- **Vertical test…** Look at a fixed dot on the lower monitor with your head at its usual height, then slightly higher and lower. The `vertical-*.json` report includes median vertical error in pixels, eye height in the frame, relative face size, and sample counts. Your saved calibration remains available after the test.
+- **Vertical test…** Look at a fixed dot on the lower monitor with your head at its usual height, then slightly higher and lower. Use the camera preview to check each position. The `vertical-*.json` report includes median vertical error in pixels, eye height in the frame, relative face size, and sample counts. Your saved calibration remains available after the test.
 
 ## Build and install
 
