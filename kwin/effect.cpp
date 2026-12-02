@@ -1,10 +1,16 @@
 #include <kwin/activities.h>
 #include <kwin/core/inputdevice.h>
 #include <kwin/core/output.h>
+#include <kwin/core/rendertarget.h>
+#include <kwin/core/renderviewport.h>
 #include <kwin/effect/effect.h>
+#include <kwin/effect/effecthandler.h>
 #include <kwin/input.h>
 #include <kwin/input_event.h>
 #include <kwin/input_event_spy.h>
+#include <kwin/opengl/glshader.h>
+#include <kwin/opengl/glshadermanager.h>
+#include <kwin/opengl/glvertexbuffer.h>
 #include <kwin/pointer_input.h>
 #include <kwin/virtualdesktops.h>
 #include <kwin/wayland/seat.h>
@@ -13,6 +19,7 @@
 #include <kwin/workspace.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <numeric>
@@ -28,6 +35,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
+#include <QTimer>
 
 using namespace KWin;
 
@@ -46,6 +54,12 @@ public:
     GlanceEffect()
     {
         m_motion.start();
+        m_correctionTimer.setSingleShot(true);
+        m_correctionTimer.setTimerType(Qt::PreciseTimer);
+        connect(&m_correctionTimer, &QTimer::timeout, this, [] {
+            effects->addRepaintFull();
+        });
+        connect(effects, &EffectsHandler::screenAboutToLock, this, &GlanceEffect::hideCorrection);
         connect(input(), &InputRedirection::globalPointerChanged, this, [this](const QPointF &pos) {
             remember(pos);
         });
@@ -64,19 +78,28 @@ public:
             qWarning("Wayland Glance: cannot register KWin D-Bus service");
         }
 
-        auto *shortcut = new QAction(tr("Pause or resume Wayland Glance"), this);
-        shortcut->setObjectName(QStringLiteral("WaylandGlanceToggle"));
-        const QList<QKeySequence> keys{QKeySequence(QStringLiteral("Meta+Alt+G"))};
-        KGlobalAccel::self()->setDefaultShortcut(shortcut, keys);
-        KGlobalAccel::self()->setShortcut(shortcut, keys);
-        connect(shortcut, &QAction::triggered, this, [] {
-            const auto call = QDBusMessage::createMethodCall(app, path, app, "Toggle");
-            QDBusConnection::sessionBus().call(call, QDBus::NoBlock);
-        });
+        const auto registerShortcut = [this](const QString &name, const QString &text,
+                                             const QString &key, const char *method) {
+            auto *shortcut = new QAction(text, this);
+            shortcut->setObjectName(name);
+            shortcut->setAutoRepeat(false);
+            const QList<QKeySequence> keys{QKeySequence(key)};
+            KGlobalAccel::self()->setDefaultShortcut(shortcut, keys);
+            KGlobalAccel::self()->setShortcut(shortcut, keys);
+            connect(shortcut, &QAction::triggered, this, [method] {
+                const auto call = QDBusMessage::createMethodCall(app, path, app, method);
+                QDBusConnection::sessionBus().call(call, QDBus::NoBlock);
+            });
+        };
+        registerShortcut(QStringLiteral("WaylandGlanceToggle"), tr("Pause or resume Wayland Glance"),
+                         QStringLiteral("Meta+Alt+G"), "Toggle");
+        registerShortcut(QStringLiteral("WaylandGlanceCorrectMiss"), tr("Correct a Wayland Glance miss"),
+                         QStringLiteral("Meta+Alt+M"), "BeginCorrection");
     }
 
     ~GlanceEffect() override
     {
+        hideCorrection();
         if (m_registered) {
             auto bus = QDBusConnection::sessionBus();
             bus.unregisterService(service);
@@ -84,7 +107,65 @@ public:
         }
     }
 
+    bool isActive() const override
+    {
+        return m_correctionTimer.isActive();
+    }
+
+    bool blocksDirectScanout() const override
+    {
+        return isActive();
+    }
+
+    bool paintScreen(const RenderTarget &target, const RenderViewport &viewport, int mask,
+                     const Region &deviceRegion, LogicalOutput *screen) override
+    {
+        if (!effects->paintScreen(target, viewport, mask, deviceRegion, screen)) {
+            return false;
+        }
+        const Region damage = deviceRegion & viewport.deviceRect();
+        if (!isActive() || !target.framebuffer() || damage.isEmpty()) {
+            return true;
+        }
+
+        const auto bounds = viewport.renderRect();
+        const auto scale = viewport.scale();
+        const float left = bounds.left() * scale;
+        const float right = bounds.right() * scale;
+        const float top = bounds.top() * scale;
+        const float bottom = bounds.bottom() * scale;
+        const std::array vertices{
+            QVector2D(left, top), QVector2D(right, top),
+            QVector2D(left, bottom), QVector2D(right, bottom),
+        };
+        ShaderBinder shader(ShaderTrait::UniformColor | ShaderTrait::TransformColorspace);
+        shader.shader()->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, viewport.projectionMatrix());
+        shader.shader()->setColorspaceUniforms(ColorDescription::sRGB, target.colorDescription(), RenderingIntent::Perceptual);
+        shader.shader()->setUniform(GLShader::ColorUniform::Color, QColor(120, 120, 120, 128));
+
+        auto *verticesBuffer = GLVertexBuffer::streamingBuffer();
+        verticesBuffer->setVertices(vertices);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_SCISSOR_TEST);
+        verticesBuffer->render(damage, GL_TRIANGLE_STRIP, true);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        return true;
+    }
+
 public Q_SLOTS:
+    Q_SCRIPTABLE void SetInputDelays(quint32 keyboardMs, quint32 mouseMs)
+    {
+        if (!calledByApp()) {
+            sendErrorReply(QDBusError::AccessDenied, QStringLiteral("Only Wayland Glance may configure input delays"));
+            return;
+        }
+        m_keyboardDelayMs = std::min(keyboardMs, 10000u);
+        m_mouseDelayMs = std::min(mouseMs, 10000u);
+        m_observation.invalidate();
+    }
+
     Q_SCRIPTABLE QString Layout() const
     {
         QJsonArray layout;
@@ -112,7 +193,41 @@ public Q_SLOTS:
         return QString::fromUtf8(QJsonDocument(trace).toJson(QJsonDocument::Compact));
     }
 
+    Q_SCRIPTABLE QString ArmCorrection(quint32 serial)
+    {
+        if (!calledByApp() || waylandServer()->isScreenLocked() || input()->qtButtonStates() != Qt::NoButton
+            || waylandServer()->seat()->isDrag()) {
+            return {};
+        }
+        m_correctionSerial = serial;
+        m_correctionTimer.start(10000);
+        effects->addRepaintFull();
+        return QString::fromLatin1(m_gazeDecision.isValid() && m_gazeDecision.elapsed() <= 500
+            ? m_gazeReason : "no_recent_kwin_decision");
+    }
+
+    Q_SCRIPTABLE void CancelCorrection(quint32 serial)
+    {
+        if (calledByApp() && serial == m_correctionSerial) {
+            hideCorrection();
+        }
+    }
+
 private:
+    void hideCorrection()
+    {
+        if (m_correctionTimer.isActive()) {
+            m_correctionTimer.stop();
+            effects->addRepaintFull();
+        }
+    }
+
+    bool calledByApp() const
+    {
+        const auto owner = QDBusConnection::sessionBus().interface()->serviceOwner(app);
+        return calledFromDBus() && owner.isValid() && owner.value() == message().service();
+    }
+
     static QJsonValue rectangle(const Window *window)
     {
         if (!window) {
@@ -134,25 +249,29 @@ private:
         if (input()->pointer()->isConstrained()) {
             return "pointer_constrained";
         }
-        if (m_typing.isValid() && m_typing.elapsed() < 1500) {
+        if (m_typing.isValid() && m_typing.elapsed() < m_keyboardDelayMs) {
             return "recent_typing";
         }
-        return m_motion.elapsed() < 450 ? "recent_mouse_input" : nullptr;
+        return m_motion.elapsed() < m_mouseDelayMs ? "recent_mouse_input" : nullptr;
     }
 
     QString observe(const QString &target, const QPointF &gaze, const QString &sideOutput,
                     double sideX, bool monitorsOnly, const QString &layout, QJsonObject *trace)
     {
-        const auto report = [trace](const char *result, const char *reason) {
+        if (!calledByApp()) {
+            if (trace) {
+                trace->insert("reason", "unauthorized_sender");
+            }
+            return QStringLiteral("denied");
+        }
+        const auto report = [this, trace](const char *result, const char *reason) {
+            m_gazeReason = reason;
+            m_gazeDecision.start();
             if (trace) {
                 trace->insert("reason", reason);
             }
             return QString::fromLatin1(result);
         };
-        const auto owner = QDBusConnection::sessionBus().interface()->serviceOwner(app);
-        if (!calledFromDBus() || !owner.isValid() || owner.value() != message().service()) {
-            return report("denied", "unauthorized_sender");
-        }
         if (trace) {
             trace->insert("active", rectangle(workspace()->activeWindow()));
         }
@@ -295,15 +414,35 @@ private:
     void pointerMotion(PointerMotionEvent *event) override
     {
         if (!event->warp) {
-            m_motion.restart();
+            noteMouseInput();
+        }
+    }
+
+    void pointerAxis(PointerAxisEvent *) override
+    {
+        noteMouseInput();
+    }
+
+    void noteMouseInput()
+    {
+        m_motion.restart();
+        if (m_mouseDelayMs != 0) {
             m_observation.invalidate();
         }
     }
 
-    void pointerButton(PointerButtonEvent *) override
+    void pointerButton(PointerButtonEvent *event) override
     {
-        m_motion.restart();
-        m_observation.invalidate();
+        noteMouseInput();
+        if (!m_correctionTimer.isActive() || waylandServer()->isScreenLocked()) {
+            return;
+        }
+        if (event->state == PointerButtonState::Pressed && event->button == Qt::LeftButton) {
+            hideCorrection();
+            auto call = QDBusMessage::createMethodCall(app, path, app, "CorrectionTarget");
+            call.setArguments({m_correctionSerial, event->position.x(), event->position.y()});
+            QDBusConnection::sessionBus().call(call, QDBus::NoBlock);
+        }
     }
 
     void keyboardKey(KeyboardKeyEvent *event) override
@@ -324,7 +463,9 @@ private:
         if (insertsText || std::ranges::find(editingKeys, key) != std::end(editingKeys)
             || (key >= Qt::Key_Dead_Grave && key <= Qt::Key_Dead_Longsolidusoverlay)) {
             m_typing.start();
-            m_observation.invalidate();
+            if (m_keyboardDelayMs != 0) {
+                m_observation.invalidate();
+            }
         }
     }
 
@@ -421,8 +562,14 @@ private:
         return nullptr;
     }
 
+    quint32 m_keyboardDelayMs = 1500;
+    quint32 m_mouseDelayMs = 450;
     QElapsedTimer m_motion;
     QElapsedTimer m_typing;
+    QTimer m_correctionTimer;
+    quint32 m_correctionSerial = 0;
+    QElapsedTimer m_gazeDecision;
+    const char *m_gazeReason = "no_recent_kwin_decision";
     QElapsedTimer m_observation;
     QElapsedTimer m_outputDwell;
     QElapsedTimer m_windowDwell;

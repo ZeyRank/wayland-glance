@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 binary="${1:-$project_dir/target/debug/wayland-glance}"
-bridge="${2:-$project_dir/build/kwin/waylandglance-v6.so}"
+bridge="${2:-$project_dir/build/kwin/waylandglance-v9.so}"
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 plugin_dir="$HOME/.local/lib/wayland-glance/qt6-plugins/kwin/effects/plugins"
@@ -25,7 +25,7 @@ message() {
 
 install -d "$plugin_dir" "$drop_in" "$data_dir/applications" "$HOME/.local/bin"
 install -m 755 "$binary" "$installed_binary"
-install -m 755 "$bridge" "$plugin_dir/waylandglance-v6.so"
+install -m 755 "$bridge" "$plugin_dir/waylandglance-v9.so"
 cat > "$drop_in/wayland-glance.conf" <<'UNIT'
 [Service]
 Environment="QT_PLUGIN_PATH=%h/.local/lib/wayland-glance/qt6-plugins"

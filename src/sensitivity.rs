@@ -12,6 +12,9 @@ use crate::{
 const MIN_GAIN: f64 = 60.0;
 const MAX_GAIN: f64 = 160.0;
 const MAX_OFFSET: f64 = 160.0;
+const DEFAULT_KEYBOARD_DELAY_MS: u32 = 1500;
+const DEFAULT_MOUSE_DELAY_MS: u32 = 450;
+const MAX_INPUT_DELAY_MS: u32 = 10_000;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
@@ -37,14 +40,29 @@ impl Axis {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Sensitivity {
     pub monitors_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<Language>,
+    pub keyboard_delay_ms: u32,
+    pub mouse_delay_ms: u32,
     vertical: Axis,
     horizontal: BTreeMap<String, Axis>,
+}
+
+impl Default for Sensitivity {
+    fn default() -> Self {
+        Self {
+            monitors_only: false,
+            language: None,
+            keyboard_delay_ms: DEFAULT_KEYBOARD_DELAY_MS,
+            mouse_delay_ms: DEFAULT_MOUSE_DELAY_MS,
+            vertical: Axis::default(),
+            horizontal: BTreeMap::new(),
+        }
+    }
 }
 
 impl Sensitivity {
@@ -182,6 +200,22 @@ fn add_axis(parent: &gtk::Box, name: &str, offset_caption: &str, axis: Axis) -> 
     }
 }
 
+fn delay_control(parent: &gtk::Box, caption: &str, value: u32) -> gtk::SpinButton {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let label = gtk::Label::new(Some(caption));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_hexpand(true);
+    let delay = gtk::SpinButton::with_range(0.0, f64::from(MAX_INPUT_DELAY_MS), 50.0);
+    delay.set_numeric(true);
+    delay.set_value(f64::from(value.min(MAX_INPUT_DELAY_MS)));
+    label.set_mnemonic_widget(Some(&delay));
+    row.append(&label);
+    row.append(&delay);
+    parent.append(&row);
+    delay
+}
+
 pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
     gtk::init().context(tr!(
         "Could not open sensitivity settings",
@@ -239,6 +273,31 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
     monitors_only.set_active(settings.monitors_only);
     form.append(&monitors_only);
 
+    let keyboard_delay = delay_control(
+        &form,
+        tr!("Resume after typing (ms)", "Відновлення після друку (мс)"),
+        settings.keyboard_delay_ms,
+    );
+    let mouse_delay = delay_control(
+        &form,
+        tr!(
+            "Resume after using the mouse (ms)",
+            "Відновлення після роботи з мишею (мс)"
+        ),
+        settings.mouse_delay_ms,
+    );
+    let shortcuts = gtk::Button::with_label(tr!("Keyboard shortcuts…", "Комбінації клавіш…"));
+    shortcuts.set_halign(gtk::Align::Start);
+    form.append(&shortcuts);
+    let shortcut_hint = gtk::Label::new(Some(tr!(
+        "The button opens KWin in KDE Shortcuts. Search for Wayland Glance to find pause/resume and correction.",
+        "Кнопка відкриває розділ KWin у скороченнях KDE. Введи Wayland Glance у пошуку, щоб знайти паузу й позначення промаху."
+    )));
+    shortcut_hint.set_wrap(true);
+    shortcut_hint.set_xalign(0.0);
+    shortcut_hint.add_css_class("dim-label");
+    form.append(&shortcut_hint);
+
     let intro = gtk::Label::new(Some(tr!(
         "100% uses the calibrated sensitivity. Adjust the offset if your gaze consistently lands in a neighboring window or on another screen.",
         "100% — як під час калібрування. Зсув допомагає, якщо погляд систематично потрапляє в сусіднє вікно або на сусідній екран."
@@ -277,6 +336,24 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
     error.set_wrap(true);
     error.add_css_class("error");
     root.append(&error);
+    shortcuts.connect_clicked({
+        let error = error.clone();
+        move |_| {
+            let launcher = gtk::gio::SubprocessLauncher::new(gtk::gio::SubprocessFlags::NONE);
+            match launcher.spawn(&[
+                std::ffi::OsStr::new("kcmshell6"),
+                std::ffi::OsStr::new("--args"),
+                std::ffi::OsStr::new("kwin"),
+                std::ffi::OsStr::new("kcm_keys"),
+            ]) {
+                Ok(_) => error.set_text(""),
+                Err(problem) => error.set_text(&tr_format!(
+                    "Could not open KDE Shortcuts. {problem}",
+                    "Не вдалося відкрити налаштування комбінацій KDE. {problem}"
+                )),
+            }
+        }
+    });
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     let reset = gtk::Button::with_label(tr!("Reset", "Скинути"));
@@ -325,8 +402,12 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
     reset.connect_clicked({
         let controls = controls.clone();
         let monitors_only = monitors_only.clone();
+        let keyboard_delay = keyboard_delay.clone();
+        let mouse_delay = mouse_delay.clone();
         move |_| {
             monitors_only.set_active(false);
+            keyboard_delay.set_value(f64::from(DEFAULT_KEYBOARD_DELAY_MS));
+            mouse_delay.set_value(f64::from(DEFAULT_MOUSE_DELAY_MS));
             controls.0.reset();
             for (_, axis) in &controls.1 {
                 axis.reset();
@@ -339,6 +420,10 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
         move |_| {
             let mut settings = staged.borrow_mut();
             settings.monitors_only = monitors_only.is_active();
+            keyboard_delay.update();
+            mouse_delay.update();
+            settings.keyboard_delay_ms = keyboard_delay.value_as_int() as u32;
+            settings.mouse_delay_ms = mouse_delay.value_as_int() as u32;
             settings.language = language_options
                 .get(language.selected() as usize)
                 .copied()
@@ -368,6 +453,20 @@ pub fn edit(path: PathBuf, outputs: Vec<Output>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_delays_default_for_older_settings_and_round_trip() {
+        let mut settings: Sensitivity = serde_json::from_str(r#"{"monitors_only":true}"#).unwrap();
+        assert_eq!(settings.keyboard_delay_ms, 1500);
+        assert_eq!(settings.mouse_delay_ms, 450);
+
+        settings.keyboard_delay_ms = 0;
+        settings.mouse_delay_ms = 1234;
+        let reopened: Sensitivity =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(reopened.keyboard_delay_ms, 0);
+        assert_eq!(reopened.mouse_delay_ms, 1234);
+    }
 
     #[test]
     fn language_preference_is_optional_and_round_trips() {

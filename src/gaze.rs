@@ -5,9 +5,11 @@ use crate::language::{tr, tr_format};
 
 pub const FEATURES: usize = 8;
 pub type Feature = [f64; FEATURES];
-const HEAD_POSITION: std::ops::Range<usize> = 4..6;
+pub const HEAD_X: usize = 4;
+const HEAD_POSITION: std::ops::Range<usize> = HEAD_X..6;
 const MIN_SIZE_CHANGE: f64 = 0.10;
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Observation {
     pub feature: Feature,
     pub face_size: f64,
@@ -263,7 +265,7 @@ impl Profile {
     }
 }
 
-fn locate(outputs: &[Output], point: (f64, f64)) -> Option<Prediction<'_>> {
+pub(crate) fn locate(outputs: &[Output], point: (f64, f64)) -> Option<Prediction<'_>> {
     let mut matching = outputs.iter().filter_map(|output| output.at(point));
     let output = matching.next()?;
     matching
@@ -339,12 +341,11 @@ impl DistanceProfile {
         let mut in_layout = 0;
         let mut x_error = 0.0;
         let mut y_error = 0.0;
-        for (held_out, target) in targets.iter().enumerate() {
-            // Exclude every frame from this fixation, including its contribution to normalization.
+        for target in targets {
+            // Hold out the screen location in every head position.
             let training: Vec<_> = targets
                 .iter()
-                .enumerate()
-                .filter_map(|(index, other)| (index != held_out).then_some(other))
+                .filter(|other| other.output != target.output || other.position != target.position)
                 .collect();
             let fold = Profile::fit_model(&self.model.camera, outputs.clone(), &training)?;
             let (x, y) = outputs[target.output].point(target.position);
@@ -400,6 +401,32 @@ impl Calibration {
             Self::Multiple(calibration) => &calibration.profiles[0].model.outputs,
         };
         locate(outputs, self.estimate(observation)?)
+    }
+
+    pub fn feature_distance(&self, a: &Observation, b: &Observation) -> f64 {
+        let scale = match self {
+            Self::Legacy(profile) => &profile.scale,
+            Self::Multiple(calibration) => {
+                &calibration
+                    .profiles
+                    .iter()
+                    .min_by(|left, right| {
+                        (left.face_size - a.face_size)
+                            .abs()
+                            .total_cmp(&(right.face_size - a.face_size).abs())
+                    })
+                    .expect("distance calibration has three profiles")
+                    .model
+                    .scale
+            }
+        };
+        a.feature
+            .iter()
+            .zip(b.feature)
+            .zip(scale)
+            .map(|((left, right), scale)| ((left - right) / scale).powi(2))
+            .sum::<f64>()
+            .sqrt()
     }
 
     pub fn estimate(&self, observation: &Observation) -> Option<(f64, f64)> {
@@ -546,6 +573,57 @@ mod tests {
                 .predict(&[0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn lateral_samples_allow_gaze_predictions_off_center() {
+        let outputs: Vec<_> = (0..2)
+            .map(|index| Output {
+                name: index.to_string(),
+                x: 0.0,
+                y: 1080.0 * f64::from(index),
+                width: 1920.0,
+                height: 1080.0,
+            })
+            .collect();
+        let feature = |(x, y): (f64, f64), head_x: f64| {
+            let mut feature = [0.0; FEATURES];
+            feature[HEAD_X] = head_x;
+            feature[6] = x / 1920.0 + 2.0 * (head_x - 0.5);
+            feature[7] = y / 2160.0;
+            feature
+        };
+        let mut targets = Vec::new();
+        for (index, output) in outputs.iter().enumerate() {
+            for position in [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8)] {
+                targets.push(Target {
+                    output: index,
+                    position,
+                    frames: vec![feature(output.point(position), 0.5); 14],
+                });
+            }
+        }
+        let centered = Profile::fit("/dev/video0", outputs.clone(), &targets).unwrap();
+        for head_x in [0.4, 0.6] {
+            let position = (0.5, 0.5);
+            targets.push(Target {
+                output: 1,
+                position,
+                frames: vec![feature(outputs[1].point(position), head_x); 14],
+            });
+        }
+        let calibrated = Profile::fit("/dev/video0", outputs.clone(), &targets).unwrap();
+
+        for head_x in [0.42, 0.58] {
+            for x_fraction in [0.30, 0.70] {
+                let point = outputs[1].point((x_fraction, 0.55));
+                let shifted = feature(point, head_x);
+                assert!(centered.predict(&shifted).is_none());
+                let prediction = calibrated.predict(&shifted).unwrap();
+                assert_eq!(prediction.output, "1");
+                assert!((prediction.point.0 - point.0).abs() < 50.0);
+            }
+        }
     }
 
     #[test]

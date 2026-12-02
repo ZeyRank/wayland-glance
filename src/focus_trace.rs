@@ -8,13 +8,14 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::language::tr;
 
-use crate::gaze::Prediction;
+use crate::gaze::{Observation, Output, Prediction};
 
-pub fn report_path(stem: &str, extension: &str) -> Result<PathBuf> {
+pub fn state_dir() -> Result<PathBuf> {
     let state = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -23,10 +24,12 @@ pub fn report_path(stem: &str, extension: &str) -> Result<PathBuf> {
             "Could not locate the diagnostics directory",
             "Не вдалося знайти каталог для діагностики"
         ))?;
+    Ok(state.join("wayland-glance"))
+}
+
+pub fn report_path(stem: &str, extension: &str) -> Result<PathBuf> {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    Ok(state
-        .join("wayland-glance")
-        .join(format!("{stem}-{timestamp}.{extension}")))
+    Ok(state_dir()?.join(format!("{stem}-{timestamp}.{extension}")))
 }
 
 pub struct FocusTrace {
@@ -99,6 +102,68 @@ impl FocusTrace {
         )?;
         self.file.flush()?;
         Ok(self.path)
+    }
+}
+
+#[derive(Serialize)]
+pub struct CorrectionSample {
+    #[serde(skip)]
+    pub captured: Instant,
+    pub observation: Option<Observation>,
+    pub projected: Option<(f64, f64)>,
+    pub adjusted: Option<(f64, f64)>,
+    pub effective: Option<(f64, f64)>,
+    pub corrected: bool,
+}
+
+pub struct Correction {
+    started: Instant,
+    kwin_reason: String,
+    sample: Option<CorrectionSample>,
+}
+
+impl Correction {
+    pub fn start(sample: Option<CorrectionSample>, kwin_reason: String) -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            kwin_reason,
+            sample: sample.filter(|sample| {
+                started.duration_since(sample.captured) <= Duration::from_millis(500)
+            }),
+        }
+    }
+
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() >= Duration::from_secs(10)
+    }
+
+    pub fn example(&self) -> Option<(Observation, Option<(f64, f64)>)> {
+        let sample = self.sample.as_ref()?;
+        Some((sample.observation?, sample.adjusted))
+    }
+
+    pub fn save(self, point: (f64, f64), outputs: &[Output]) -> Result<PathBuf> {
+        let output = outputs
+            .iter()
+            .find_map(|output| output.at(point))
+            .context(tr!(
+                "The click was outside the monitor layout",
+                "Клік поза межами розкладки моніторів"
+            ))?;
+        let path = report_path("correction", "json")?;
+        crate::save_json(
+            &path,
+            &json!({
+                "version": 1,
+                "target": {"output": output, "x": point.0, "y": point.1},
+                "outputs": outputs,
+                "kwin_reason": self.kwin_reason,
+                "sample": self.sample,
+                "sample_age_ms": self.sample.as_ref().map(|sample| self.started.duration_since(sample.captured).as_millis()),
+            }),
+        )?;
+        Ok(path)
     }
 }
 

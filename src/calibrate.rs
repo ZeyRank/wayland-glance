@@ -13,11 +13,13 @@ use serde::Serialize;
 
 use crate::{
     camera::{Camera, PreviewFrame},
-    gaze::{Calibration, CalibrationQuality, DistanceProfile, Observation, Output, Target},
+    gaze::{Calibration, CalibrationQuality, DistanceProfile, HEAD_X, Observation, Output, Target},
     language::{tr, tr_format},
 };
 
-const POINTS: [(f64, f64); 5] = [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8)];
+const CENTER: (f64, f64) = (0.5, 0.5);
+const POINTS: [(f64, f64); 5] = [(0.2, 0.2), (0.8, 0.2), CENTER, (0.2, 0.8), (0.8, 0.8)];
+const MIN_HEAD_SHIFT: f64 = 0.035;
 const FRAMES: usize = 14;
 const SETTLE: Duration = Duration::from_millis(700);
 const PREVIEW_DELAY: Duration = Duration::from_millis(550);
@@ -32,6 +34,7 @@ struct Screen {
     window: gtk::Window,
     drawing: gtk::DrawingArea,
     label: gtk::Label,
+    countdown: gtk::Label,
     start: gtk::Button,
     preview: gtk::Box,
     picture: gtk::Picture,
@@ -40,6 +43,15 @@ struct Screen {
 }
 
 impl Screen {
+    fn show_countdown(&self, digit: &str) {
+        if self.countdown.text() != digit {
+            self.countdown.set_markup(&format!(
+                "<span size=\"98304\" weight=\"bold\" foreground=\"#ffffff\">{digit}</span>"
+            ));
+        }
+        self.countdown.set_visible(true);
+    }
+
     fn show_preview(&self, frame: CaptureFrame) {
         let detected = frame.observation.is_some();
         let PreviewFrame { width, height, bgr } = frame.preview;
@@ -151,6 +163,12 @@ fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
             instructions.append(&preview);
             instructions.append(&start);
             overlay.add_overlay(&instructions);
+            let countdown = gtk::Label::builder()
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
+                .visible(false)
+                .build();
+            overlay.add_overlay(&countdown);
             window.set_child(Some(&overlay));
             let closing = loop_.clone();
             window.connect_close_request(move |_| {
@@ -173,6 +191,7 @@ fn screens(outputs: &[Output], loop_: &glib::MainLoop) -> Result<Vec<Screen>> {
                 window,
                 drawing,
                 label,
+                countdown,
                 start,
                 preview,
                 picture,
@@ -334,6 +353,26 @@ fn show_quality(screen: &Screen, qualities: &[(&str, &str, Option<CalibrationQua
     screen.start.grab_focus();
 }
 
+fn countdown_digit(elapsed: Duration) -> Option<&'static str> {
+    match elapsed.as_secs() {
+        0 => Some("3"),
+        1 => Some("2"),
+        2 => Some("1"),
+        _ => None,
+    }
+}
+
+fn median_head_x(target: &Target) -> f64 {
+    let mut positions: Vec<_> = target.frames.iter().map(|frame| frame[HEAD_X]).collect();
+    median(&mut positions).expect("completed calibration target has frames")
+}
+
+fn head_is_shifted(head_x: f64, neutral: f64, first_side: Option<f64>) -> bool {
+    let offset = head_x - neutral;
+    offset.abs() >= MIN_HEAD_SHIFT
+        && first_side.is_none_or(|first| offset * (first - neutral) < 0.0)
+}
+
 pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
     gtk::init().context(tr!(
         "Could not open the calibration window",
@@ -350,6 +389,21 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
             })
         })
         .collect();
+    let anchor_output = outputs
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.y.total_cmp(&b.y))
+        .map_or(0, |(index, _)| index);
+    let neutral_target = targets
+        .iter()
+        .position(|target| target.output == anchor_output && target.position == CENTER)
+        .expect("the anchor monitor has a center target");
+    let first_side = targets.len();
+    targets.extend((0..2).map(|_| Target {
+        output: anchor_output,
+        position: CENTER,
+        frames: Vec::new(),
+    }));
     let started = Rc::new(Cell::new(false));
     let done = Rc::new(Cell::new(false));
     for (index, screen) in screens.iter().enumerate() {
@@ -382,8 +436,10 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
 
     let mut sizes = Vec::with_capacity(targets.len() * FRAMES);
     let mut announced = None;
+    let mut switch_countdown = None;
     let mut point_start = Instant::now();
     let mut last_detection = point_start;
+    let mut lateral_reference = None;
     let interval = glib::timeout_add_local(Duration::from_millis(60), move || {
         let screen = &screens[targets[index].output];
         let frame = match rx.try_recv() {
@@ -394,6 +450,7 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
                     "{error:#}. Натисни Esc."
                 ));
                 screen.hide_preview();
+                screen.countdown.set_visible(false);
                 screen.start.set_visible(false);
                 *keep_result.borrow_mut() = Err(error);
                 return glib::ControlFlow::Break;
@@ -408,23 +465,62 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
             return glib::ControlFlow::Continue;
         }
         let (distance_id, distance, _) = distances[profiles.len()];
+        let side_instruction = match index.checked_sub(first_side) {
+            Some(0) => Some(tr!(
+                "Keep looking at the dot. Shift your head slightly left without changing distance.",
+                "Дивись на точку. Трохи змісти голову вліво, зберігаючи відстань.",
+            )),
+            Some(_) => Some(tr!(
+                "Keep looking at the dot. Shift your head to the other side of your usual position.",
+                "Дивись на точку. Змісти голову вправо від звичного положення.",
+            )),
+            None => None,
+        };
         if announced != Some(index) {
             for screen in &screens {
                 screen.hide_preview();
             }
             screen.start.set_visible(false);
-            screen.point.set(Some(targets[index].position));
+            let switching_outputs = index > 0 && targets[index - 1].output != targets[index].output;
+            screen
+                .point
+                .set((!switching_outputs).then_some(targets[index].position));
             screen.drawing.queue_draw();
-            screen.label.set_text(&tr_format!(
-                "{distance} · dot {}/{}\nStay at this distance and look at the dot.",
-                "{distance} · точка {}/{}\nЗалишайся на цій відстані та дивись на точку.",
+            let instruction = side_instruction.unwrap_or(tr!(
+                "Stay at this distance and look at the dot.",
+                "Залишайся на цій відстані та дивись на точку.",
+            ));
+            screen.label.set_text(&format!(
+                "{distance} · {}/{}\n{instruction}",
                 index + 1,
                 targets.len()
             ));
+            lateral_reference = side_instruction.map(|_| {
+                let neutral = median_head_x(&targets[neutral_target]);
+                let previous = (index > first_side).then(|| median_head_x(&targets[first_side]));
+                (neutral, previous)
+            });
             show_screen(&screens, screen);
             point_start = Instant::now();
             last_detection = point_start;
+            if switching_outputs {
+                screen.show_countdown("3");
+                switch_countdown = Some(point_start);
+            }
             announced = Some(index);
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(started_at) = switch_countdown {
+            if let Some(digit) = countdown_digit(started_at.elapsed()) {
+                screen.show_countdown(digit);
+            } else {
+                screen.countdown.set_visible(false);
+                screen.point.set(Some(targets[index].position));
+                screen.drawing.queue_draw();
+                point_start = Instant::now();
+                last_detection = point_start;
+                switch_countdown = None;
+            }
             return glib::ControlFlow::Continue;
         }
         if let Some(frame) = frame {
@@ -434,10 +530,23 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
                     screen.hide_preview();
                     point_start = last_detection;
                 }
+                if let Some((neutral, first)) = lateral_reference
+                    && !head_is_shifted(observation.feature[HEAD_X], neutral, first)
+                {
+                    point_start = last_detection;
+                    camera_frames -= targets[index].frames.len();
+                    targets[index].frames.clear();
+                    screen
+                        .label
+                        .set_text(side_instruction.expect("lateral target has instructions"));
+                    return glib::ControlFlow::Continue;
+                }
                 if point_start.elapsed() >= SETTLE {
                     camera_frames += 1;
                     targets[index].frames.push(observation.feature);
-                    sizes.push(observation.face_size);
+                    if lateral_reference.is_none() {
+                        sizes.push(observation.face_size);
+                    }
                     screen.label.set_text(&tr_format!(
                         "{distance} · dot {}/{} · {}%",
                         "{distance} · точка {}/{} · {}%",
@@ -451,6 +560,10 @@ pub fn run(camera: String, outputs: Vec<Output>, path: PathBuf) -> Result<()> {
                     camera_frames += 1;
                 }
                 if last_detection.elapsed() >= PREVIEW_DELAY {
+                    if lateral_reference.is_some() {
+                        camera_frames -= targets[index].frames.len();
+                        targets[index].frames.clear();
+                    }
                     screen.show_preview(frame);
                 }
             }
@@ -801,6 +914,26 @@ pub fn vertical_test(camera: String, outputs: Vec<Output>, model: Calibration) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_countdown_shows_three_seconds_without_a_zero() {
+        assert_eq!(countdown_digit(Duration::ZERO), Some("3"));
+        assert_eq!(countdown_digit(Duration::from_millis(999)), Some("3"));
+        assert_eq!(countdown_digit(Duration::from_secs(1)), Some("2"));
+        assert_eq!(countdown_digit(Duration::from_secs(2)), Some("1"));
+        assert_eq!(countdown_digit(Duration::from_millis(2999)), Some("1"));
+        assert_eq!(countdown_digit(Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn lateral_targets_require_two_opposite_shifts_in_camera_coordinates() {
+        for first in [0.44, 0.56] {
+            assert!(head_is_shifted(first, 0.50, None));
+            assert!(!head_is_shifted(first, 0.50, Some(first)));
+            assert!(head_is_shifted(1.0 - first, 0.50, Some(first)));
+            assert!(!head_is_shifted(0.51, 0.50, Some(first)));
+        }
+    }
 
     #[test]
     fn vertical_report_keeps_rejected_counts_and_signed_error() {

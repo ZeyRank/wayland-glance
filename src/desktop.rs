@@ -11,6 +11,26 @@ const PATH: &str = "/org/zeyrank/WaylandGlance";
 
 struct Controls(Sender<Action>);
 
+async fn require_effect(
+    header: &zbus::message::Header<'_>,
+    bus: &zbus::Connection,
+) -> zbus::fdo::Result<()> {
+    let dbus = zbus::fdo::DBusProxy::new(bus).await?;
+    let owner = dbus
+        .get_name_owner(BRIDGE.try_into().map_err(zbus::Error::from)?)
+        .await?;
+    if header.sender() != Some(&owner) {
+        return Err(zbus::fdo::Error::AccessDenied(
+            tr!(
+                "Only the KWin effect may send input events",
+                "Лише ефект KWin може надсилати події введення"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[zbus::interface(name = "org.zeyrank.WaylandGlance")]
 impl Controls {
     async fn toggle(
@@ -18,20 +38,31 @@ impl Controls {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] bus: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
-        let dbus = zbus::fdo::DBusProxy::new(bus).await?;
-        let owner = dbus
-            .get_name_owner(BRIDGE.try_into().map_err(zbus::Error::from)?)
-            .await?;
-        if header.sender() != Some(&owner) {
-            return Err(zbus::fdo::Error::AccessDenied(
-                tr!(
-                    "Only the KWin effect may toggle the camera",
-                    "Лише ефект KWin може вмикати й вимикати камеру"
-                )
-                .into(),
-            ));
-        }
+        require_effect(&header, bus).await?;
         let _ = self.0.send(Action::Toggle);
+        Ok(())
+    }
+
+    async fn begin_correction(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] bus: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        require_effect(&header, bus).await?;
+        let _ = self.0.send(Action::BeginCorrection);
+        Ok(())
+    }
+
+    async fn correction_target(
+        &self,
+        serial: u32,
+        x: f64,
+        y: f64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] bus: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        require_effect(&header, bus).await?;
+        let _ = self.0.send(Action::CorrectionTarget(serial, x, y));
         Ok(())
     }
 }
@@ -55,7 +86,7 @@ impl<'a> Desktop<'a> {
     }
 
     pub fn load(&self, bus: &Connection) -> Result<String> {
-        const EFFECT: &str = "waylandglance-v6";
+        const EFFECT: &str = "waylandglance-v9";
         let effects =
             Proxy::new(bus, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects").context(tr!(
                 "KWin in a KDE Plasma Wayland session is required",
@@ -63,6 +94,9 @@ impl<'a> Desktop<'a> {
             ))?;
         if !effects.call::<_, _, bool>("isEffectLoaded", &(EFFECT,))? {
             for previous in [
+                "waylandglance-v8",
+                "waylandglance-v7",
+                "waylandglance-v6",
                 "waylandglance-v5",
                 "waylandglance-v4",
                 "waylandglance-v3",
@@ -85,11 +119,29 @@ impl<'a> Desktop<'a> {
         self.layout()
     }
 
+    pub fn set_input_delays(&self, keyboard_ms: u32, mouse_ms: u32) -> Result<()> {
+        self.0
+            .call("SetInputDelays", &(keyboard_ms, mouse_ms))
+            .context(tr!(
+                "Could not update input delays in KWin",
+                "Не вдалося оновити затримки введення в KWin"
+            ))
+    }
+
     pub fn layout(&self) -> Result<String> {
         self.0.call("Layout", &()).context(tr!(
             "The Wayland Glance adapter is unavailable. Enable the corresponding KWin effect.",
             "Адаптер Wayland Glance недоступний. Увімкни відповідний ефект KWin."
         ))
+    }
+
+    pub fn arm_correction(&self, serial: u32) -> Result<Option<String>> {
+        let reason: String = self.0.call("ArmCorrection", &(serial,))?;
+        Ok((!reason.is_empty()).then_some(reason))
+    }
+
+    pub fn cancel_correction(&self, serial: u32) {
+        let _ = self.0.call::<_, _, ()>("CancelCorrection", &(serial,));
     }
 
     pub fn observe(

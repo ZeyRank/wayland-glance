@@ -3,6 +3,7 @@ mod camera;
 mod desktop;
 mod focus_trace;
 mod gaze;
+mod gaze_correction;
 mod language;
 mod sensitivity;
 
@@ -30,6 +31,8 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Action {
     Toggle,
+    BeginCorrection,
+    CorrectionTarget(u32, f64, f64),
     Calibrate,
     Sensitivity,
     FocusTrace,
@@ -176,6 +179,18 @@ fn load_calibration(path: &Path) -> Result<Option<Calibration>> {
     ))
 }
 
+fn load_corrections(
+    path: &Path,
+    model: Option<&Calibration>,
+    device: &str,
+    outputs: &[Output],
+) -> gaze_correction::Corrections {
+    gaze_correction::Corrections::load(path, model, device, outputs).unwrap_or_else(|error| {
+        eprintln!("{error:#}");
+        Default::default()
+    })
+}
+
 fn save_calibration(path: &Path, model: &Calibration) -> Result<()> {
     save_json(path, model)
 }
@@ -258,10 +273,12 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
         eprintln!("{error:#}");
         Default::default()
     });
+    desktop.set_input_delays(sensitivity.keyboard_delay_ms, sensitivity.mouse_delay_ms)?;
     let mut model = load_calibration(&path).unwrap_or_else(|error| {
         eprintln!("{error:#}");
         None
     });
+    let mut learned = load_corrections(&path, model.as_ref(), device, &outputs);
     let tray = Tray {
         actions: tx,
         status: tr!("Pause", "Пауза").into(),
@@ -276,6 +293,9 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
     let mut child = None;
     let mut had_gaze = false;
     let mut trace: Option<focus_trace::FocusTrace> = None;
+    let mut last_sample = None;
+    let mut correction_serial = 0_u32;
+    let mut correction: Option<focus_trace::Correction> = None;
     let mut checked = Instant::now();
     let mut previous_status = String::new();
     let mut status = match open_camera(device, model.as_ref(), &outputs) {
@@ -293,6 +313,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                 let resume = match dialog {
                     Dialog::Calibration if exit.success() => {
                         model = load_calibration(&path)?;
+                        learned = load_corrections(&path, model.as_ref(), device, &outputs);
                         true
                     }
                     Dialog::Calibration => {
@@ -316,7 +337,15 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                     }
                     Dialog::Sensitivity { resume } => {
                         match sensitivity::load(&settings_path) {
-                            Ok(settings) => sensitivity = settings,
+                            Ok(settings) => {
+                                if let Err(error) = desktop.set_input_delays(
+                                    settings.keyboard_delay_ms,
+                                    settings.mouse_delay_ms,
+                                ) {
+                                    eprintln!("{error:#}");
+                                }
+                                sensitivity = settings;
+                            }
                             Err(error) => eprintln!("{error:#}"),
                         }
                         status = tr!("Paused · camera released", "Пауза · камеру звільнено").into();
@@ -345,7 +374,24 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
             };
             finish_trace(&tray, &mut trace, reason);
         }
-        let displayed_status = if trace.is_some() {
+        if active.is_none() {
+            if correction.take().is_some() {
+                desktop.cancel_correction(correction_serial);
+            }
+            last_sample = None;
+        } else if correction
+            .as_ref()
+            .is_some_and(focus_trace::Correction::expired)
+        {
+            correction = None;
+            focus_trace::notify(tr!(
+                "Correction timed out",
+                "Час для позначення промаху минув"
+            ));
+        }
+        let displayed_status = if correction.is_some() {
+            tr!("Click where you were looking", "Клікни там, куди дивився")
+        } else if trace.is_some() {
             tr!("Recording focus diagnostics", "Діагностика фокуса · запис")
         } else {
             &status
@@ -366,6 +412,85 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
         } else {
             100
         })) {
+            Ok(Action::BeginCorrection) if correction.is_none() => {
+                if active.is_none() {
+                    focus_trace::notify(tr!(
+                        "Resume tracking to mark a missed switch",
+                        "Увімкни стеження, щоб позначити промах",
+                    ));
+                    continue;
+                }
+                correction_serial = correction_serial.wrapping_add(1);
+                match desktop.arm_correction(correction_serial) {
+                    Ok(Some(reason)) => {
+                        correction =
+                            Some(focus_trace::Correction::start(last_sample.take(), reason));
+                        if had_gaze {
+                            let _ =
+                                desktop.observe(None, None, sensitivity.monitors_only, &signature);
+                            had_gaze = false;
+                        }
+                        focus_trace::notify(tr!(
+                            "Click where you were looking within 10 seconds",
+                            "Клікни там, куди дивився, протягом 10 секунд",
+                        ));
+                    }
+                    Ok(None) => focus_trace::notify(tr!(
+                        "Could not start correction. Release the mouse buttons and try again.",
+                        "Не вдалося почати виправлення. Відпусти кнопки миші й спробуй ще раз.",
+                    )),
+                    Err(error) => focus_trace::notify(&tr_format!(
+                        "Could not start correction. {error:#}",
+                        "Не вдалося почати виправлення. {error:#}"
+                    )),
+                }
+            }
+            Ok(Action::CorrectionTarget(serial, x, y)) if serial == correction_serial => {
+                if let Some(pending) = correction.take() {
+                    let example = pending.example();
+                    let saved = desktop.layout().and_then(|layout| {
+                        ensure!(
+                            layout == signature,
+                            tr!(
+                                "The monitor layout changed",
+                                "Розкладка моніторів змінилася"
+                            ),
+                        );
+                        pending.save((x, y), &outputs)
+                    });
+                    match saved {
+                        Ok(report) => {
+                            learned = load_corrections(&path, model.as_ref(), device, &outputs);
+                            let destination = example
+                                .and_then(|(pose, adjusted)| {
+                                    learned.apply(
+                                        model.as_ref()?,
+                                        &pose,
+                                        adjusted.and_then(|point| gaze::locate(&outputs, point)),
+                                        &outputs,
+                                    )
+                                })
+                                .filter(|prediction| {
+                                    gaze::locate(&outputs, (x, y))
+                                        .is_some_and(|clicked| clicked.output == prediction.output)
+                                });
+                            let label = if destination.is_some() {
+                                tr!(
+                                    "Correction active for similar gaze",
+                                    "Корекція активна для схожого погляду",
+                                )
+                            } else {
+                                tr!("Correction example saved", "Приклад промаху збережено")
+                            };
+                            focus_trace::notify(&format!("{label}\n{}", report.display()));
+                        }
+                        Err(error) => focus_trace::notify(&tr_format!(
+                            "Could not save correction. {error:#}",
+                            "Не вдалося зберегти промах. {error:#}",
+                        )),
+                    }
+                }
+            }
             Ok(Action::FocusTrace) if active.is_some() && child.is_none() && trace.is_none() => {
                 match focus_trace::FocusTrace::start(&signature) {
                     Ok(recorder) => trace = Some(recorder),
@@ -376,6 +501,9 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                 }
             }
             Ok(Action::Quit) => {
+                if correction.take().is_some() {
+                    desktop.cancel_correction(correction_serial);
+                }
                 finish_trace(&tray, &mut trace, "app_exited");
                 if let Some((mut process, _)) = child.take() {
                     let _ = process.kill();
@@ -398,6 +526,7 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                         Ok((new_outputs, new)) => {
                             signature = new;
                             outputs = new_outputs;
+                            learned = load_corrections(&path, model.as_ref(), device, &outputs);
                             match open_camera(device, model.as_ref(), &outputs) {
                                 Ok(camera) => {
                                     active = Some(camera);
@@ -483,25 +612,29 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                 continue;
             }
         };
+        if correction.is_some() {
+            continue;
+        }
+        let captured = Instant::now();
         let raw = frame
             .as_ref()
             .and_then(|frame| model.as_ref()?.predict(frame));
         let projected = raw
             .map(|gaze| gaze.point)
             .or_else(|| model.as_ref()?.estimate(frame.as_ref()?));
-        let prediction = raw.and_then(|raw| sensitivity.apply(raw, &outputs));
-        let side = if sensitivity.monitors_only {
+        let baseline = raw.and_then(|raw| sensitivity.apply(raw, &outputs));
+        let correction = frame
+            .as_ref()
+            .and_then(|pose| learned.apply(model.as_ref()?, pose, baseline, &outputs));
+        let prediction = correction.or(baseline);
+        let monitors_only = sensitivity.monitors_only || correction.is_some();
+        let side = if monitors_only {
             None
         } else {
             projected.and_then(|point| sensitivity.side_gaze(point, &outputs))
         };
         let outcome = if let Some(recorder) = &mut trace {
-            match desktop.trace_observation(
-                prediction.as_ref(),
-                side,
-                sensitivity.monitors_only,
-                &signature,
-            ) {
+            match desktop.trace_observation(prediction.as_ref(), side, monitors_only, &signature) {
                 Ok(response) => {
                     if let Err(error) =
                         recorder.sample(frame.is_some(), projected, raw, prediction, &response)
@@ -530,16 +663,19 @@ fn run(device: &str, diagnostics: bool) -> Result<()> {
                 }
             }
         } else if prediction.is_some() || side.is_some() || had_gaze {
-            Some(desktop.observe(
-                prediction.as_ref(),
-                side,
-                sensitivity.monitors_only,
-                &signature,
-            ))
+            Some(desktop.observe(prediction.as_ref(), side, monitors_only, &signature))
         } else {
             None
         };
         had_gaze = prediction.is_some() || side.is_some();
+        last_sample = Some(focus_trace::CorrectionSample {
+            captured,
+            observation: frame,
+            projected,
+            adjusted: baseline.map(|prediction| prediction.point),
+            effective: prediction.map(|prediction| prediction.point),
+            corrected: correction.is_some(),
+        });
         if let Some(outcome) = outcome {
             match outcome {
                 Ok(outcome)
